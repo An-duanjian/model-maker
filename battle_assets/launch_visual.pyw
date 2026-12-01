@@ -3,13 +3,16 @@
 import sys, tkinter as tk
 from tkinter import filedialog, messagebox
 from pathlib import Path
-from visual_studio import EX, ROOT, serve
 
 if __name__ == '__main__':
     root = tk.Tk()
     root.withdraw()
-    m, n = EX / 'model-205420', EX / 'np-205420'
     try:
+        # Imported here so the error box below also shows a wrong Python version or a missing
+        # analysis folder: pythonw has no console to print them to.
+        from visual_studio import EX, ROOT, serve
+
+        m, n = EX / 'model-205420', EX / 'np-205420'
         if '--choose' in sys.argv:
             value = filedialog.askdirectory(
                 title='选择角色工程（含 mapping.json 和 editable 文件夹）', initialdir=EX

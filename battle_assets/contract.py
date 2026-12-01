@@ -7,10 +7,32 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 # Keep the next line verbatim: portable-release/build_portable.py replaces it by exact text.
 sys.path[:0]=[str(ROOT),str(ROOT/'analysis/unity-deps')]  # fmt: skip
-from analysis.spine_bridge.bundle import load_bundle
-from analysis.spine_bridge.common import require, sha, read_json
-from PIL import Image
-import attrs
+try:
+    from analysis.spine_bridge.bundle import load_bundle
+    from analysis.spine_bridge.common import require, sha, read_json
+    from PIL import Image
+    import attrs
+except ImportError as e:
+    # Name the setup step that is missing; the error alone names only a module, such as
+    # lz4._version when the Python version is wrong.
+    problems = []
+    if sys.version_info[:2] != (3, 13):
+        problems.append(
+            f'需要 Python 3.13，当前是 {sys.version.split()[0]}：'
+            'analysis\\unity-deps 里的编译库只支持 3.13，请用 py -3.13 启动。'
+        )
+    # The portable build replaces the sys.path line and keeps these folders elsewhere.
+    if str(ROOT / 'analysis/unity-deps') in sys.path:
+        missing = [ROOT / 'analysis' / d for d in ('spine_bridge', 'unity-deps')]
+        missing = [str(d) for d in missing if not d.is_dir()]
+        if missing:
+            problems.append(
+                f'找不到 {"、".join(missing)}：工具文件夹 {Path(__file__).resolve().parents[1]}'
+                ' 要直接放在含 analysis 文件夹的工作区里，例如 E:\\fgo\\model maker。'
+            )
+    if not problems:
+        raise
+    raise ImportError(''.join(problems) + f'（{e}）') from None
 
 
 def ref(i):
