@@ -181,45 +181,153 @@ def add_pulses(tree, specs):
     tree['m_MuscleClipSize'] += count * (4 * frames + 8)
 
 
+def add_node(b, trees, parent, name, layer, renderer=False, position=None):
+    """Clone a new child GameObject and Transform under Transform `parent` and link it in.
+    trees caches parent typetrees so several children can be added to one parent.
+    Returns (GameObject id, Transform id). With renderer=True the GameObject also lists
+    component trid + 1, so the caller must clone the renderer right after this returns."""
+    par = b.obj[parent]
+    pt = trees.setdefault(parent, par.read_typetree())
+    go = b.obj[pt['m_GameObject']['m_PathID']]
+    gid = b.next_id
+    trid = gid + 1
+    b.clone(
+        go,
+        {
+            'm_Component': [
+                {'component': ref(x)} for x in ([trid, trid + 1] if renderer else [trid])
+            ],
+            'm_Layer': layer,
+            'm_Name': name,
+            'm_Tag': 0,
+            'm_IsActive': True,
+        },
+    )
+    tr = {
+        'm_GameObject': ref(gid),
+        'm_LocalRotation': dict(x=0, y=0, z=0, w=1),
+        'm_LocalPosition': xyz(position or [0] * 3),
+        'm_LocalScale': xyz([1] * 3),
+        'm_Children': [],
+        'm_Father': ref(parent),
+    }
+    b.clone(par, tr)
+    pt['m_Children'].append(ref(trid))
+    b.edit(par, pt)
+    return gid, trid
+
+
+def clone_texture(b, tex, name, png):
+    """A private copy of the source texture that holds the mark's PNG, clamped at its edges."""
+    tt = tex.read_typetree()
+    with Image.open(io.BytesIO(base64.b64decode(png))) as im:
+        pixels = im.convert('RGBA').transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes()
+        tt.update(
+            m_Name=name,
+            m_Width=im.width,
+            m_Height=im.height,
+            m_TextureFormat=4,
+            m_MipCount=1,
+            m_CompleteImageSize=len(pixels),
+            m_StreamData={'path': '', 'offset': 0, 'size': 0},
+        )
+        tt['image data'] = pixels
+    tt['m_TextureSettings'].update(m_WrapU=1, m_WrapV=1, m_WrapW=1)
+    return b.clone(tex, tt)
+
+
+def clone_material(b, mat, tex, tid, name, mode):
+    """A private copy of the source material that samples texture tid and draws one step
+    after the source skin. 'opacity' sets _fade to 0 for the clips to animate; 'static'
+    sets it to 1. Both reset the _Color tint to white."""
+    mt = mat.read_typetree()
+    mt['m_Name'] = name
+    main = next(val for k, val in mt['m_SavedProperties']['m_TexEnvs'] if k == '_MainTex')
+    require(main['m_Texture'] == ref(tex.path_id), 'Unsupported source shader')
+    main.update(m_Texture=ref(tid), m_Scale={'x': 1.0, 'y': 1.0}, m_Offset={'x': 0.0, 'y': 0.0})
+    # Draw after the source skin; its actual AlphaBlendSingleFlat shader depth-tests both passes.
+    # Do not force an always-on-top overlay: closer hair and equipment must still occlude it.
+    queue = mt['m_CustomRenderQueue']
+    if queue < 0:
+        shader = b.obj[mt['m_Shader']['m_PathID']].read_typetree()['m_ParsedForm']
+        require(
+            all(
+                dict(sub['m_Tags']['tags']).get('QUEUE') == 'Transparent'
+                for sub in shader['m_SubShaders']
+            ),
+            '无法判定底片材质的实际绘制顺序',
+        )
+        queue = 3000
+    if mode == 'opacity':
+        shader = b.obj[mt['m_Shader']['m_PathID']].read_typetree()['m_ParsedForm']
+        require(shader['m_Name'] == 'FGO_CH/AlphaBlendSingleFlat', '此材质尚未验证透明度播放')
+        props = mt['m_SavedProperties']
+        require(any(k == '_fade' for k, _ in props['m_Floats']), '印记材质缺少 _fade 参数')
+        # Neutral tint preserves the imported artwork; the source body material stays untouched.
+        color = next(c for k, c in props['m_Colors'] if k == '_Color')
+        color.update(r=1.0, g=1.0, b=1.0, a=1.0)
+        props['m_Floats'] = [(k, 0.0 if k == '_fade' else val) for k, val in props['m_Floats']]
+    if mode == 'static':
+        props = mt['m_SavedProperties']
+        props['m_Floats'] = [(k, 1.0 if k == '_fade' else val) for k, val in props['m_Floats']]
+        for k, c in props['m_Colors']:
+            if k == '_Color':
+                c.update(r=1.0, g=1.0, b=1.0, a=1.0)
+    mt['m_CustomRenderQueue'] = queue + 1
+    return b.clone(mat, mt)
+
+
+def vertex_buffer(positions, uv, weights, bone_indices, remap):
+    """One interleaved stream per vertex: position, UV0, four weights and four bone indices
+    (renumbered by remap). Returns the bytes, the 14-entry channel table and the bounds."""
+    raw = b''.join(
+        struct.pack(
+            '<3f2f4f4I',
+            *pos,
+            u,
+            1 - vv,
+            *ww,
+            *(remap[i] if w > 0 else 0 for i, w in zip(ii, ww)),
+        )
+        for pos, u, vv, ww, ii in zip(positions, uv[::2], uv[1::2], weights, bone_indices)
+    )
+    ch = [dict(stream=0, offset=0, format=0, dimension=0) for _ in range(14)]
+    for j, off, fmt, n in ((0, 0, 0, 3), (4, 12, 0, 2), (12, 20, 0, 4), (13, 36, 10, 4)):
+        ch[j].update(offset=off, format=fmt, dimension=n)
+    lo = [min(pos[i] for pos in positions) for i in range(3)]
+    hi = [max(pos[i] for pos in positions) for i in range(3)]
+    box = {
+        'm_Center': xyz([(x + y) / 2 for x, y in zip(lo, hi)]),
+        'm_Extent': xyz([(y - x) / 2 + 0.05 for x, y in zip(lo, hi)]),
+    }
+    return raw, ch, box
+
+
+def pulse_cycles(st, v, mode):
+    """Pulse count per clip that animates the mark. 'static' marks animate nothing.
+    One renderer/skin, many clips. Use the original tempo in one-shots; only
+    snap looping clips to an integer number of periods so the seam is blue."""
+    animations = st.mapping['animations']
+    scope = v.get('scope', 'single')
+    targets = [] if mode == 'static' else list(animations) if scope == 'all' else [v['clip']]
+    reference = animations[v['clip']]['duration']
+    require(reference > 0, '呼吸参照动作时长无效')
+    out = {}
+    for target in targets:
+        cycles = v['cycles']
+        if target != v['clip']:
+            cycles *= animations[target]['duration'] / reference
+            if st.clip_loops[target]:
+                cycles = max(1, math.floor(cycles + 0.5))
+        out[target] = cycles
+    return out
+
+
 def build_marks(st, src, dest, edits):
     b = Bundle(src, 'actor')
     summary = []
     clips = defaultdict(list)
     parent_trees = {}
-
-    def create_node(parent, name, layer, renderer=False, position=None):
-        par = b.obj[parent]
-        pt = parent_trees.setdefault(parent, par.read_typetree())
-        go = b.obj[pt['m_GameObject']['m_PathID']]
-        # The GameObject and its Transform are the next two clones. With renderer=True the
-        # caller must clone the renderer right after this returns, so it gets trid + 1.
-        gid = b.next_id
-        trid = gid + 1
-        b.clone(
-            go,
-            {
-                'm_Component': [
-                    {'component': ref(x)} for x in ([trid, trid + 1] if renderer else [trid])
-                ],
-                'm_Layer': layer,
-                'm_Name': name,
-                'm_Tag': 0,
-                'm_IsActive': True,
-            },
-        )
-        tr = {
-            'm_GameObject': ref(gid),
-            'm_LocalRotation': dict(x=0, y=0, z=0, w=1),
-            'm_LocalPosition': xyz(position or [0] * 3),
-            'm_LocalScale': xyz([1] * 3),
-            'm_Children': [],
-            'm_Father': ref(parent),
-        }
-        b.clone(par, tr)
-        pt['m_Children'].append(ref(trid))
-        b.edit(par, pt)
-        return gid, trid
-
     bones = {x['pathID']: x for x in st.mapping['bones']}
     for key, v in edits.items():
         p = st.by_part[v['source']]
@@ -231,58 +339,9 @@ def build_marks(st, src, dest, edits):
         layer = go['m_Layer']
         name = 'studio_' + key
         tex = b.obj[int(att['textureID'])]
-        tt = tex.read_typetree()
-        with Image.open(io.BytesIO(base64.b64decode(v['png']))) as im:
-            pixels = im.convert('RGBA').transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes()
-            tt.update(
-                m_Name=name,
-                m_Width=im.width,
-                m_Height=im.height,
-                m_TextureFormat=4,
-                m_MipCount=1,
-                m_CompleteImageSize=len(pixels),
-                m_StreamData={'path': '', 'offset': 0, 'size': 0},
-            )
-            tt['image data'] = pixels
-        tt['m_TextureSettings'].update(m_WrapU=1, m_WrapV=1, m_WrapW=1)
-        tid = b.clone(tex, tt)
-        mat = b.obj[int(att['materialID'])]
-        mt = mat.read_typetree()
-        mt['m_Name'] = name
-        main = next(val for k, val in mt['m_SavedProperties']['m_TexEnvs'] if k == '_MainTex')
-        require(main['m_Texture'] == ref(tex.path_id), 'Unsupported source shader')
-        main.update(m_Texture=ref(tid), m_Scale={'x': 1.0, 'y': 1.0}, m_Offset={'x': 0.0, 'y': 0.0})
-        # Draw after the source skin; its actual AlphaBlendSingleFlat shader depth-tests both passes.
-        # Do not force an always-on-top overlay: closer hair and equipment must still occlude it.
-        queue = mt['m_CustomRenderQueue']
-        if queue < 0:
-            shader = b.obj[mt['m_Shader']['m_PathID']].read_typetree()['m_ParsedForm']
-            require(
-                all(
-                    dict(sub['m_Tags']['tags']).get('QUEUE') == 'Transparent'
-                    for sub in shader['m_SubShaders']
-                ),
-                '无法判定底片材质的实际绘制顺序',
-            )
-            queue = 3000
+        tid = clone_texture(b, tex, name, v['png'])
         mode = v.get('effect', 'scale')
-        if mode == 'opacity':
-            shader = b.obj[mt['m_Shader']['m_PathID']].read_typetree()['m_ParsedForm']
-            require(shader['m_Name'] == 'FGO_CH/AlphaBlendSingleFlat', '此材质尚未验证透明度播放')
-            props = mt['m_SavedProperties']
-            require(any(k == '_fade' for k, _ in props['m_Floats']), '印记材质缺少 _fade 参数')
-            # Neutral tint preserves the imported artwork; the source body material stays untouched.
-            color = next(c for k, c in props['m_Colors'] if k == '_Color')
-            color.update(r=1.0, g=1.0, b=1.0, a=1.0)
-            props['m_Floats'] = [(k, 0.0 if k == '_fade' else val) for k, val in props['m_Floats']]
-        if mode == 'static':
-            props = mt['m_SavedProperties']
-            props['m_Floats'] = [(k, 1.0 if k == '_fade' else val) for k, val in props['m_Floats']]
-            for k, c in props['m_Colors']:
-                if k == '_Color':
-                    c.update(r=1.0, g=1.0, b=1.0, a=1.0)
-        mt['m_CustomRenderQueue'] = queue + 1
-        mid = b.clone(mat, mt)
+        mid = clone_material(b, b.obj[int(att['materialID'])], tex, tid, name, mode)
         mesh = b.obj[int(p['mesh'])]
         t = mesh.read_typetree()
         h = MeshHandler(mesh.read())
@@ -317,7 +376,7 @@ def build_marks(st, src, dest, edits):
                 hashes.append(t['m_BoneNameHashes'][old])
                 boxes.append(copy.deepcopy(t['m_BonesAABB'][old]))
                 continue
-            _, helper = create_node(pid, name + '_pivot', layer, position=anchor)
+            _, helper = add_node(b, parent_trees, pid, name + '_pivot', layer, position=anchor)
             for row in range(3):
                 bm[f'e{row}3'] -= anchor[row]
             binds.append(bm)
@@ -346,28 +405,7 @@ def build_marks(st, src, dest, edits):
         )
         for pos in positions:
             pos[0] += depth_delta
-        raw = b''.join(
-            struct.pack(
-                '<3f2f4f4I',
-                *pos,
-                u,
-                1 - vv,
-                *ww,
-                *(remap[i] if w > 0 else 0 for i, w in zip(ii, ww)),
-            )
-            for pos, u, vv, ww, ii in zip(
-                positions, v['uv'][::2], v['uv'][1::2], source_w, source_b
-            )
-        )
-        ch = [dict(stream=0, offset=0, format=0, dimension=0) for _ in range(14)]
-        for j, off, fmt, n in ((0, 0, 0, 3), (4, 12, 0, 2), (12, 20, 0, 4), (13, 36, 10, 4)):
-            ch[j].update(offset=off, format=fmt, dimension=n)
-        lo = [min(pos[i] for pos in positions) for i in range(3)]
-        hi = [max(pos[i] for pos in positions) for i in range(3)]
-        box = {
-            'm_Center': xyz([(x + y) / 2 for x, y in zip(lo, hi)]),
-            'm_Extent': xyz([(y - x) / 2 + 0.05 for x, y in zip(lo, hi)]),
-        }
+        raw, ch, box = vertex_buffer(positions, v['uv'], source_w, source_b, remap)
         t.update(
             m_Name=name,
             m_BindPose=binds,
@@ -399,7 +437,7 @@ def build_marks(st, src, dest, edits):
             '不支持压缩或带形变的底片',
         )
         mesh_id = b.clone(mesh, t)
-        gid, trid = create_node(parent, name, layer, True)
+        gid, trid = add_node(b, parent_trees, parent, name, layer, True)
         rt.update(
             m_GameObject=ref(gid),
             m_Mesh=ref(mesh_id),
@@ -413,24 +451,14 @@ def build_marks(st, src, dest, edits):
         if mode == 'opacity':
             path = bones[str(parent)]['relativePath'] + '/' + name
             paths.append(path)
-        # One renderer/skin, many clips. Use the original tempo in one-shots; only
-        # snap looping clips to an integer number of periods so the seam is blue.
-        animations = st.mapping['animations']
         scope = v.get('scope', 'single')
-        targets = [] if mode == 'static' else list(animations) if scope == 'all' else [v['clip']]
-        reference = animations[v['clip']]['duration']
-        require(reference > 0, '呼吸参照动作时长无效')
-        for target in targets:
-            cycles = v['cycles']
-            if target != v['clip']:
-                cycles *= animations[target]['duration'] / reference
-                if st.clip_loops[target]:
-                    cycles = max(1, math.floor(cycles + 0.5))
+        pulses = pulse_cycles(st, v, mode)
+        for target, cycles in pulses.items():
             clips[target].extend((crc(path), v['amplitude'], cycles, mode) for path in paths)
         summary.append(
             dict(
                 scope=scope,
-                clips=targets,
+                clips=list(pulses),
                 effect=mode,
                 bindingProperty=(
                     'material._fade'
