@@ -57,9 +57,11 @@ async function state(page) {
       summary[mode] = await state(page);
       await shot(mode);
       if (mode === 'parts' || mode === 'bone') {
-        // Pick another list entry and move the clock, then look again.
+        // Pick another list entry and move the clock, then look again. Selecting resets the
+        // view, which is fitted to the pose on the next frame, so let that frame happen first.
         await page.selectOption('#assets', { index: 3 });
         await page.dispatchEvent('#assets', 'change');
+        await settle(page);
         await page.$eval('#time', el => {
           el.value = String(Number(el.max || 1) / 3);
           el.dispatchEvent(new Event('input', { bubbles: true }));
