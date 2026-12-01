@@ -1,0 +1,2 @@
+# Copied third-party libraries: keep diffs and logs short.
+deps/** -diff

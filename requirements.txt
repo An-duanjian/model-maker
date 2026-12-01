@@ -1,0 +1,17 @@
+# deps/ 里的依赖库版本清单（Windows x64、CPython 3.13）。库文件已提交在 deps/，正常使用不需要 pip。
+# 2026-12-01 从 E:\fgo\analysis\unity-deps 和本机 Python 3.13 的 numpy 原样复制。
+# 部分版本（如 tpk_ar 0.2.4）在 PyPI 上找不到 Windows 二进制包，所以不能只靠这个清单用 pip 重建。
+archspec==0.2.7
+astc-encoder-py==0.1.12
+attrs==26.1.0
+brotli==1.2.1
+etcpak==0.9.15
+fmod_toolkit==0.1.3
+fsspec==2026.9.0
+lz4==4.4.5
+pillow==13.0.0
+pyfmodex==0.7.2
+texture2ddecoder==1.0.6
+tpk_ar==0.2.4
+UnityPy==1.25.4
+numpy==2.4.0
