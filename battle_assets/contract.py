@@ -323,19 +323,72 @@ def edit_camera_positions(cam, before, after):
     return changed
 
 
+def finite(v):
+    return type(v) in (float, int) and math.isfinite(v) and abs(v) < 3.4e38
+
+
+def state_names(states):
+    """Every state name in a clip_states() result."""
+    return {s['name'] for g in states.values() for s in g}
+
+
+def art_animations(art_states, art):
+    """The names an art play-animation event's AnimationName may be set to: the art's
+    SimpleAnimation states (art_states, from clip_states) and its AnimationClips."""
+    return state_names(art_states) | {o.read().m_Name for o in art.of('AnimationClip')}
+
+
+def check_event_edit(before, fields, duration, actor_states, art_names):
+    """Raise unless `fields`, the complete new field values of the inventory event `before`,
+    only change what the NP build can write. Only changed values are checked, in field order.
+
+    actor_states is the set of names the Actor's play-animation event may switch to.
+    art_names is called, without arguments, only when an AnimationName changes, and returns
+    the names it may change to."""
+    for k, v in fields.items():
+        if v == before['fields'][k]:
+            continue
+        if k in ('animationName', 'AnimationName'):
+            if (
+                k == 'animationName'
+                and before['class'] == 'USFGOChrPlayAnimEvent'
+                and before['target'] == '/Actor'
+            ):
+                valid = actor_states
+            elif k == 'AnimationName':
+                valid = art_names()
+            else:
+                valid = set()
+            require(type(v) == str and v in valid, 'Unproven animation destination: ' + str(v))
+        else:
+            require(finite(v), k + ' must be finite')
+            if k == 'firetime':
+                require(0 <= v <= duration, 'Event outside sequence')
+            if k == 'volume':
+                require(0 <= v <= 1, 'Volume must be 0..1')
+            if k == 'playbackSpeed':
+                require(v > 0, 'Playback speed must be positive')
+            if k in ('startTime', 'stopTime'):
+                require(v >= 0, 'Negative new clip time')
+    if 'nearClipPlane' in fields:
+        require(0 < fields['nearClipPlane'] < fields['farClipPlane'], 'Invalid camera clip planes')
+    if (
+        'startTime' in fields
+        and 'stopTime' in fields
+        and (
+            fields['startTime'] != before['fields']['startTime']
+            or fields['stopTime'] != before['fields']['stopTime']
+        )
+    ):
+        require(fields['startTime'] <= fields['stopTime'], 'Reversed clip interval')
+
+
 def apply_edits(base, doc, art, seq, cam, images, actor=None):
     require(doc.keys() == base.keys(), 'Document schema changed')
     for k in base.keys() - {'events', 'cameraPositions', 'artStates'}:
         require(doc[k] == base[k], 'Read-only or wrong source: ' + k)
     changed = []
-    states = set()
-    if actor:
-        for s in clip_states(actor).values():
-            states.update(x['name'] for x in s)
-
-    def finite(v):
-        return type(v) in (float, int) and math.isfinite(v) and abs(v) < 3.4e38
-
+    states = state_names(clip_states(actor)) if actor else set()
     for section in ('events', 'cameraPositions', 'artStates'):
         require(doc[section].keys() == base[section].keys(), 'Added or missing ' + section)
     for oid, b in base['events'].items():
@@ -348,48 +401,14 @@ def apply_edits(base, doc, art, seq, cam, images, actor=None):
         )
         if a == b:
             continue
+        check_event_edit(
+            b, a['fields'], base['duration'], states, lambda: art_animations(base['artStates'], art)
+        )
         o = seq.obj[int(oid)]
         t = o.read_typetree()
-        f = a['fields']
-        for k, v in f.items():
-            if v == b['fields'][k]:
-                continue
-            if k in ('animationName', 'AnimationName'):
-                if (
-                    k == 'animationName'
-                    and b['class'] == 'USFGOChrPlayAnimEvent'
-                    and b['target'] == '/Actor'
-                ):
-                    valid = states
-                elif k == 'AnimationName':
-                    valid = {s['name'] for g in base['artStates'].values() for s in g} | {
-                        o.read().m_Name for o in art.of('AnimationClip')
-                    }
-                else:
-                    valid = set()
-                require(type(v) == str and v in valid, 'Unproven animation destination: ' + str(v))
-            else:
-                require(finite(v), k + ' must be finite')
-                if k == 'firetime':
-                    require(0 <= v <= base['duration'], 'Event outside sequence')
-                if k == 'volume':
-                    require(0 <= v <= 1, 'Volume must be 0..1')
-                if k == 'playbackSpeed':
-                    require(v > 0, 'Playback speed must be positive')
-                if k in ('startTime', 'stopTime'):
-                    require(v >= 0, 'Negative new clip time')
-            t[k] = v
-        if 'nearClipPlane' in f:
-            require(0 < f['nearClipPlane'] < f['farClipPlane'], 'Invalid camera clip planes')
-        if (
-            'startTime' in f
-            and 'stopTime' in f
-            and (
-                f['startTime'] != b['fields']['startTime']
-                or f['stopTime'] != b['fields']['stopTime']
-            )
-        ):
-            require(f['startTime'] <= f['stopTime'], 'Reversed clip interval')
+        for k, v in a['fields'].items():
+            if v != b['fields'][k]:
+                t[k] = v
         seq.edit(o, t)
         changed.append('event:' + oid)
     if cam:

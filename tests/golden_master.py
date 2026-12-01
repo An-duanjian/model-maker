@@ -266,7 +266,8 @@ def make_drafts(st) -> tuple[dict, dict]:
         'camera_unknown': draft(cameras={'0:0:0:0': [1, 2, 3]}),
         'camera_key_bad_index': draft(cameraKeys={curve: {'99999': 1}}),
         'camera_key_readonly_curve': draft(cameraKeys={readonly_curve: {'0': 1}}),
-        # Accepted when saving but rejected by the export. Phase 3 closes this gap.
+        # Rules of the NP export. Saving accepted these drafts until validation started
+        # applying the same rules (contract.check_event_edit).
         'event_speed_zero': draft(events={anim: {'playbackSpeed': 0}}),
         'event_unknown_animation': draft(events={anim: {'animationName': 'no-such-action'}}),
     }
@@ -280,7 +281,8 @@ def make_drafts(st) -> tuple[dict, dict]:
     return valid, invalid
 
 
-EXPORT_ONLY_REJECTIONS = ('event_speed_zero', 'event_unknown_animation', 'event_reversed_clip')
+# Invalid drafts that are also built, to record that the export rejects them the same way.
+EXPORT_RULE_CASES = ('event_speed_zero', 'event_unknown_animation', 'event_reversed_clip')
 
 
 def save_drafts(folder: Path, valid: dict, invalid: dict) -> None:
@@ -438,7 +440,7 @@ def check_studio(results: dict, out: Path, valid: dict, invalid: dict) -> None:
             results['validate.' + name] = attempt(lambda: st.validate(copy.deepcopy(d)))
     for name, d in valid.items():
         results['build.' + name] = build_case(st, d)
-    for name in EXPORT_ONLY_REJECTIONS:
+    for name in EXPORT_RULE_CASES:
         if name in invalid:
             results['build.' + name] = build_case(st, invalid[name])
     results['build.empty'] = build_case(st, st.empty())

@@ -3,10 +3,23 @@
 from __future__ import annotations
 import time, urllib.request, re, argparse, base64, copy, hashlib, io, json, math, mimetypes, os, secrets, shutil, sys, threading, uuid, webbrowser
 from datetime import datetime
+from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
-from contract import ROOT, Bundle, camera_slots, edit_camera_positions, require, read_json, sha
+from contract import (
+    ROOT,
+    Bundle,
+    art_animations,
+    camera_slots,
+    check_event_edit,
+    clip_states,
+    edit_camera_positions,
+    require,
+    read_json,
+    sha,
+    state_names,
+)
 from geometry import mesh_geometry, obj_build
 from battle_assets import emit, np_build
 from analysis.spine_bridge.animation import timeline_channel
@@ -134,6 +147,7 @@ class Studio:
         self.sc = {}
         self.cutin = None
         self.camera_usage = {}
+        self.actor_actions = set()
         protect(self)
         self.mask_groups = mask_groups(self)
         if self.np:
@@ -195,6 +209,10 @@ class Studio:
                 'Sequence source hash mismatch',
             )
             self.sc = sequence_curves(seq)
+        # The NP build checks a new Actor animationName against the states of the NP project's
+        # own copy of the actor. __init__ checked that copy is this actor.
+        if 'actor' in digests:
+            self.actor_actions = state_names(clip_states(self.actor))
         if 'camera' in digests:
             c = Bundle(self.np / 'source/camera.bundle', 'camera')
             require(sha(c.raw) == digests['camera'], 'Camera hash mismatch')
@@ -443,7 +461,8 @@ class Studio:
 
     def _check_events(self, events):
         for i, fields in events.items():
-            orig = self.npd['events'][i]['fields']
+            event = self.npd['events'][i]
+            orig = event['fields']
             require(fields.keys() <= orig.keys(), 'Unknown event field')
             for k, v in fields.items():
                 require(
@@ -455,6 +474,17 @@ class Studio:
             require(0 <= f['firetime'] <= self.npd['duration'], 'Event outside sequence')
             if 'nearClipPlane' in f:
                 require(0 < f['nearClipPlane'] < f['farClipPlane'], 'Invalid camera clipping')
+            # The NP build's own rules, so that a draft that saves also exports.
+            check_event_edit(
+                event, f, self.npd['duration'], self.actor_actions, lambda: self.art_actions
+            )
+
+    @cached_property
+    def art_actions(self):
+        """The names the NP build accepts for a new AnimationName. Read on first use: it needs
+        the art bundle, which opening the editor does not otherwise load."""
+        art = Bundle(self.np / 'source/art.bundle', 'art')
+        return art_animations(clip_states(art), art)
 
     def _check_cameras(self, cameras):
         for i, v in cameras.items():
