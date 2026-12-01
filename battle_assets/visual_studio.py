@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 from contract import (
     ROOT,
+    SAMPLES,
     Bundle,
     art_animations,
     camera_slots,
@@ -52,7 +53,7 @@ STATIC = {
     'library.js': ('library.js', JS),
     'style.css': ('style.css', 'text/css; charset=utf-8'),
 }
-EX = ROOT / 'analysis/battle-asset-contract'
+EX = SAMPLES  # launch_visual.pyw and QA scripts import it under this name
 KEYS = (
     'textures',
     'vertices',

@@ -40,6 +40,10 @@ RUN2 = SAMPLES / 'test-run-02'
 TOOLBOX_PROJECTS = WORKSPACE / '改模输出/可视化编辑/Toolbox资源库/工程'
 REAL_DRAFT = WORKSPACE / '改模输出/可视化编辑/83874077093ae85f/studio-v4-surface/draft.json'
 PROP_FIXTURE = WORKSPACE / 'analysis/png-contour-qa/built.json'
+TOOLBOX_HOME = WORKSPACE / 'FGOAssetToolBox'
+# The project keeps no samples; this points it, and the servers it starts, at the ones above.
+# Copies that look for samples elsewhere (改模工具) ignore it.
+os.environ.setdefault('FGO_SAMPLES', str(SAMPLES))
 BODY_MESH = '-7951170703984724126'
 WAIT_CLIP = '-5461734113081835496'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -510,8 +514,10 @@ def check_library(results: dict, out: Path) -> None:
     from studio_dependencies import options, plan
     from studio_toolbox import Library, layout
     lib = Library(out / 'library')
-    home = lib.settings()['home']
     results['library.settings'] = SCRUB(lib.settings())
+    # The default Toolbox folder depends on where the code is; use this machine's Toolbox.
+    results['library.configure_first'] = SCRUB(attempt(lambda: lib.configure(str(TOOLBOX_HOME))))
+    home = lib.settings()['home']
     for region in ('Bilibili', 'Japan'):
         r = attempt(lambda: lib.catalog(region))
         if 'ok' in r:
@@ -574,6 +580,10 @@ class Server:
     def __init__(self, code: Path, out: Path, label: str, *args):
         self.info = out / f'{label}-url.txt'
         self.log = out / f'{label}-server.log'
+        # Use this machine's Toolbox whatever the code's default Toolbox folder is.
+        settings = out / (label + '-library') / 'Toolbox资源库/settings.json'
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({'home': str(TOOLBOX_HOME)}, ensure_ascii=False), 'utf8')
         with self.log.open('w', encoding='utf8') as log:
             self.proc = subprocess.Popen(
                 [sys.executable, '-B', '-X', 'utf8', str(code / 'visual_studio.py'), '--model', str(MODEL),

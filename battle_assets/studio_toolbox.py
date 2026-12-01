@@ -3,7 +3,7 @@
 from __future__ import annotations
 import contextlib, hashlib, json, os, re, subprocess, sys, tempfile, time, urllib.request, uuid
 from pathlib import Path
-from contract import ROOT, Bundle, require
+from contract import ROOT, SAMPLES, Bundle, require
 
 REGIONS = ('Bilibili', 'Japan')
 ID = re.compile(r'[0-9]{1,12}')
@@ -194,7 +194,7 @@ class Library:
         )
 
     def prepare(self, source, region, n, digest, folder):
-        known = ROOT / 'analysis/battle-asset-contract'
+        known = SAMPLES
         sample = known / ('model-' + n)
         np = known / ('np-' + n)
         if (

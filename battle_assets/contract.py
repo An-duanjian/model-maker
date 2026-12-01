@@ -1,12 +1,13 @@
 """Offline Unity asset contract. No device, cache installation, native hooks, or network."""
 
 from __future__ import annotations
-import math, re, struct, sys
+import math, os, re, struct, sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-# Keep the next line verbatim: portable-release/build_portable.py replaces it by exact text.
-sys.path[:0]=[str(ROOT),str(ROOT/'analysis/unity-deps')]  # fmt: skip
+# The project folder, which holds battle_assets, analysis (spine_bridge) and deps (libraries).
+# Keep the next two lines verbatim: portable-release/build_portable.py replaces them by exact text.
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0]=[str(ROOT),str(ROOT/'deps')]  # fmt: skip
 try:
     from analysis.spine_bridge.bundle import load_bundle
     from analysis.spine_bridge.common import require, sha, read_json
@@ -19,20 +20,22 @@ except ImportError as e:
     if sys.version_info[:2] != (3, 13):
         problems.append(
             f'需要 Python 3.13，当前是 {sys.version.split()[0]}：'
-            'analysis\\unity-deps 里的编译库只支持 3.13，请用 py -3.13 启动。'
+            'deps 里的编译库只支持 3.13，请用 py -3.13 启动。'
         )
     # The portable build replaces the sys.path line and keeps these folders elsewhere.
-    if str(ROOT / 'analysis/unity-deps') in sys.path:
-        missing = [ROOT / 'analysis' / d for d in ('spine_bridge', 'unity-deps')]
-        missing = [str(d) for d in missing if not d.is_dir()]
+    if str(ROOT / 'deps') in sys.path:
+        folders = (ROOT / 'analysis/spine_bridge', ROOT / 'deps')
+        missing = [str(d) for d in folders if not d.is_dir()]
         if missing:
             problems.append(
-                f'找不到 {"、".join(missing)}：工具文件夹 {Path(__file__).resolve().parents[1]}'
-                ' 要直接放在含 analysis 文件夹的工作区里，例如 E:\\fgo\\model maker。'
+                f'项目文件不完整，找不到 {"、".join(missing)}：请重新复制整个 {ROOT.name} 文件夹。'
             )
     if not problems:
         raise
     raise ImportError(''.join(problems) + f'（{e}）') from None
+
+# Optional sample projects such as 205420; they are not part of the project.
+SAMPLES = Path(os.environ.get('FGO_SAMPLES') or ROOT / 'samples')
 
 
 def ref(i):

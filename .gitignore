@@ -3,3 +3,5 @@ __pycache__/
 battle_assets/toolbox-bridge/obj/
 battle_assets/toolbox-bridge/bin/
 tests/.output/
+/改模输出/
+/samples/

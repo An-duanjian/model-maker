@@ -1,4 +1,5 @@
-"""Open the sample with one click, or explicitly select other exported projects."""
+"""Open the 205420 sample with one click if it is in the samples folder; otherwise, or with
+--choose, select exported projects."""
 
 import sys, tkinter as tk
 from tkinter import filedialog, messagebox
@@ -8,14 +9,15 @@ if __name__ == '__main__':
     root = tk.Tk()
     root.withdraw()
     try:
-        # Imported here so the error box below also shows a wrong Python version or a missing
-        # analysis folder: pythonw has no console to print them to.
+        # Imported here so the error box below also shows a wrong Python version or missing
+        # project files: pythonw has no console to print them to.
         from visual_studio import EX, ROOT, serve
 
         m, n = EX / 'model-205420', EX / 'np-205420'
-        if '--choose' in sys.argv:
+        if '--choose' in sys.argv or not m.is_dir():
+            start = EX if EX.is_dir() else ROOT
             value = filedialog.askdirectory(
-                title='选择角色工程（含 mapping.json 和 editable 文件夹）', initialdir=EX
+                title='选择角色工程（含 mapping.json 和 editable 文件夹）', initialdir=start
             )
             if not value:
                 sys.exit(0)
@@ -25,7 +27,7 @@ if __name__ == '__main__':
                 '宝具工程', '同时加载对应的宝具和镜头工程？\n只编辑角色模型时请选择“否”。'
             ):
                 value = filedialog.askdirectory(
-                    title='选择宝具工程（含 edit.json 和 source 文件夹）', initialdir=EX
+                    title='选择宝具工程（含 edit.json 和 source 文件夹）', initialdir=start
                 )
                 if not value:
                     sys.exit(0)

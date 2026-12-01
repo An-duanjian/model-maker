@@ -4,8 +4,9 @@ from pathlib import Path
 import os, queue, threading, subprocess, sys, tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-ROOT = Path(__file__).resolve().parents[2]
-DATA = ROOT / 'analysis/battle-asset-contract'
+ROOT = Path(__file__).resolve().parents[1]
+# The same folder as contract.SAMPLES; this file does not import contract.
+DATA = Path(os.environ.get('FGO_SAMPLES') or ROOT / 'samples')
 NP = DATA / 'np-205420'
 MODEL = DATA / 'model-205420'
 ACTOR = NP / 'source/actor.bundle'
