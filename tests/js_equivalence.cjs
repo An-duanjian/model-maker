@@ -17,7 +17,8 @@ function parse(file) {
 }
 
 function strip(node) {
-  if (Array.isArray(node)) return node.map(strip);
+  // An empty statement in a statement list (a stray ';') does nothing; prettier drops them.
+  if (Array.isArray(node)) return node.filter((n) => n?.type !== 'EmptyStatement').map(strip);
   if (!node || typeof node !== 'object') return node;
   const out = {};
   for (const [key, value] of Object.entries(node)) {

@@ -1,12 +1,180 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>FGO · 战斗美术编辑器</title><link rel="stylesheet" href="style.css"></head><body><header><div class="brand"><span class="mark">F</span><div><small>BATTLE ASSET STUDIO</small><h1>战斗美术编辑器</h1></div></div><div class="actions"><button id="library" title="设置 Toolbox 目录，打开国服或日服模型">模型库</button><button id="currentScene" title="在模型库选择当前形态的普通镜头或宝具演出">加载当前镜头</button><button id="undo" title="Ctrl+Z">撤销</button><button id="redo" title="Ctrl+Y">重做</button><i></i><button id="save">保存草稿</button><button id="build" class="primary">导出候选包</button></div></header><nav id="tabs" aria-label="编辑模式"></nav><main><aside><div class="label">资产浏览器</div><div id="project">读取工程…</div><div id="clipBox" hidden><label for="clips">动作片段</label><select id="clips"></select></div><label id="groupBox" hidden>身体部位<select id="group"></select></label><input id="filter" aria-label="筛选资源" placeholder="按名称筛选…" autocomplete="off"><select id="assets" size="12" aria-label="资源列表"></select><div id="count"></div></aside><section class="center"><div class="stage-title"><div><small id="kind"></small><h2 id="title">正在准备资源</h2></div><div class="row"><button id="newPart" class="primary" hidden>＋ 新建部件</button><button id="fit" title="还原缩放与平移">适应画面</button></div></div><div id="scene" hidden><canvas id="film"></canvas><video id="reference" playsinline muted hidden></video><small id="refTag" hidden>原录像 · 仅供对时</small><output id="caption"></output></div><div class="stage" id="stage"><canvas id="gl" aria-hidden="true"></canvas><canvas id="view" aria-label="直接编辑视图" tabindex="0"></canvas><div id="stamp"></div></div><div id="transport" hidden><button id="play">播放</button><input type="range" id="time" min="0" max="1" step="0.001" value="0" aria-label="时间游标"><output id="timecode">0.00 s</output></div><div class="hint" id="hint"></div></section><section class="inspector"><button id="foldTools" aria-controls="tools" aria-expanded="false">关键帧属性 ▾</button><div class="label">属性检查器</div><h2 id="toolTitle"></h2><div id="tools"></div></section></main>
-<section id="curveBox" aria-label="骨骼动画时间轴" hidden>
-  <div class="dock-head"><div class="dock-name"><strong>关键帧曲线</strong><span id="channelLabel"></span></div>
-    <div id="dockTransport"></div>
-    <div class="dock-actions"><button id="prevKey" title="上一关键帧（←）" aria-label="上一关键帧">上一点</button><button id="nextKey" title="下一关键帧（→）" aria-label="下一关键帧">下一点</button>
-    <i></i><button id="zoomOut" aria-label="缩小时间轴">−</button><output id="zoomLevel">1×</output><button id="zoomIn" aria-label="放大时间轴">＋</button><button id="zoomAll" title="重置时间视野">全段</button></div>
-  </div>
-  <canvas id="curve" aria-label="关键帧曲线和播放时间标尺" tabindex="0" aria-describedby="curveHelp"></canvas>
-  <div id="windowNav"><span>全段概览</span><canvas id="navigator" aria-label="拖动亮色窗口平移时间轴"></canvas><output id="windowRange"></output></div>
-  <div class="dock-note"><span id="curveReadout"></span><span id="curveHelp">滚轮缩放 · 拖标尺定位 · 拖圆点改值</span></div>
-</section><footer><b id="dirty">正在连接</b><span id="status" role="status"></span></footer><dialog id="libraryDialog" aria-labelledby="libraryTitle"><small>FGO ASSET TOOLBOX</small><h2 id="libraryTitle">从者模型库</h2><label>Toolbox 安装目录<input id="libraryHome" type="text" spellcheck="false" placeholder="包含 FGOAssetToolBox.exe 的本地文件夹"></label><button id="librarySave">保存目录</button><label>区服<select id="libraryRegion"><option value="Bilibili">国服 · Bilibili</option><option value="Japan">日服 · Japan</option></select></label><label>按名称／模型 ID 搜索<input type="search" id="libraryQuery"></label><label><input type="checkbox" id="libraryLocal"> 只看已下载</label><select id="libraryList" size="9" aria-label="从者模型列表"></select><label><input type="checkbox" id="libraryWithScene"> 同时加载镜头资源</label><fieldset id="libraryScene" hidden><legend>按需加载 · 留空表示不加载</legend><label>普通镜头 Camera 组<input id="libraryCamera" placeholder="例如 465" inputmode="numeric"></label><label>宝具演出编号（Sequence 和素材）<input id="librarySequence" list="libraryCandidates" inputmode="numeric"><datalist id="libraryCandidates"></datalist></label><label>Motion 组（可选，用于查询普通镜头的发送状态）<input id="libraryMotion" inputmode="numeric"></label><small id="libraryEvidence"></small></fieldset><p id="libraryStatus" role="status"></p><div class="libraryActions"><button id="libraryReload">刷新列表</button><button id="libraryOpen" class="primary" disabled>打开模型</button><button id="libraryClose">关闭</button></div><a id="libraryLink" hidden target="_blank" rel="noopener">进入已准备好的模型编辑器 ↗</a></dialog><dialog id="result"><div class="label">本地输出</div><h2 id="resultTitle"></h2><pre id="resultText"></pre><button id="closeDialog">关闭</button></dialog><input type="file" id="refFile" accept="video/*" hidden><input type="file" id="skinFile" accept="image/png" hidden><input type="file" id="importPart" accept=".png,.fgopart,image/png" hidden><input type="file" id="importPng" accept="image/png" hidden><script type="module" src="app.js"></script><script type="module" src="library.js"></script></body></html>
-
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>FGO · 战斗美术编辑器</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <span class="mark">F</span>
+        <div>
+          <small>BATTLE ASSET STUDIO</small>
+          <h1>战斗美术编辑器</h1>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="library" title="设置 Toolbox 目录，打开国服或日服模型">模型库</button
+        ><button id="currentScene" title="在模型库选择当前形态的普通镜头或宝具演出">
+          加载当前镜头</button
+        ><button id="undo" title="Ctrl+Z">撤销</button><button id="redo" title="Ctrl+Y">重做</button
+        ><i></i><button id="save">保存草稿</button
+        ><button id="build" class="primary">导出候选包</button>
+      </div>
+    </header>
+    <nav id="tabs" aria-label="编辑模式"></nav>
+    <main>
+      <aside>
+        <div class="label">资产浏览器</div>
+        <div id="project">读取工程…</div>
+        <div id="clipBox" hidden>
+          <label for="clips">动作片段</label
+          ><select id="clips"></select>
+        </div>
+        <label id="groupBox" hidden>身体部位<select id="group"></select></label
+        ><input
+          id="filter"
+          aria-label="筛选资源"
+          placeholder="按名称筛选…"
+          autocomplete="off"
+        /><select id="assets" size="12" aria-label="资源列表"></select>
+        <div id="count"></div>
+      </aside>
+      <section class="center">
+        <div class="stage-title">
+          <div>
+            <small id="kind"></small>
+            <h2 id="title">正在准备资源</h2>
+          </div>
+          <div class="row">
+            <button id="newPart" class="primary" hidden>＋ 新建部件</button
+            ><button id="fit" title="还原缩放与平移">适应画面</button>
+          </div>
+        </div>
+        <div id="scene" hidden>
+          <canvas id="film"></canvas><video id="reference" playsinline muted hidden></video
+          ><small id="refTag" hidden>原录像 · 仅供对时</small><output id="caption"></output>
+        </div>
+        <div class="stage" id="stage">
+          <canvas id="gl" aria-hidden="true"></canvas
+          ><canvas id="view" aria-label="直接编辑视图" tabindex="0"></canvas>
+          <div id="stamp"></div>
+        </div>
+        <div id="transport" hidden>
+          <button id="play">播放</button
+          ><input
+            type="range"
+            id="time"
+            min="0"
+            max="1"
+            step="0.001"
+            value="0"
+            aria-label="时间游标"
+          /><output id="timecode">0.00 s</output>
+        </div>
+        <div class="hint" id="hint"></div>
+      </section>
+      <section class="inspector">
+        <button id="foldTools" aria-controls="tools" aria-expanded="false">关键帧属性 ▾</button>
+        <div class="label">属性检查器</div>
+        <h2 id="toolTitle"></h2>
+        <div id="tools"></div>
+      </section>
+    </main>
+    <section id="curveBox" aria-label="骨骼动画时间轴" hidden>
+      <div class="dock-head">
+        <div class="dock-name"><strong>关键帧曲线</strong><span id="channelLabel"></span></div>
+        <div id="dockTransport"></div>
+        <div class="dock-actions">
+          <button id="prevKey" title="上一关键帧（←）" aria-label="上一关键帧">上一点</button
+          ><button id="nextKey" title="下一关键帧（→）" aria-label="下一关键帧">下一点</button>
+          <i></i><button id="zoomOut" aria-label="缩小时间轴">−</button
+          ><output id="zoomLevel">1×</output><button id="zoomIn" aria-label="放大时间轴">＋</button
+          ><button id="zoomAll" title="重置时间视野">全段</button>
+        </div>
+      </div>
+      <canvas
+        id="curve"
+        aria-label="关键帧曲线和播放时间标尺"
+        tabindex="0"
+        aria-describedby="curveHelp"
+      ></canvas>
+      <div id="windowNav">
+        <span>全段概览</span><canvas id="navigator" aria-label="拖动亮色窗口平移时间轴"></canvas
+        ><output id="windowRange"></output>
+      </div>
+      <div class="dock-note">
+        <span id="curveReadout"></span
+        ><span id="curveHelp">滚轮缩放 · 拖标尺定位 · 拖圆点改值</span>
+      </div>
+    </section>
+    <footer><b id="dirty">正在连接</b><span id="status" role="status"></span></footer>
+    <dialog id="libraryDialog" aria-labelledby="libraryTitle">
+      <small>FGO ASSET TOOLBOX</small>
+      <h2 id="libraryTitle">从者模型库</h2>
+      <label
+        >Toolbox 安装目录<input
+          id="libraryHome"
+          type="text"
+          spellcheck="false"
+          placeholder="包含 FGOAssetToolBox.exe 的本地文件夹" /></label
+      ><button id="librarySave">保存目录</button
+      ><label
+        >区服<select id="libraryRegion">
+          <option value="Bilibili">国服 · Bilibili</option>
+          <option value="Japan">日服 · Japan</option>
+        </select></label
+      ><label>按名称／模型 ID 搜索<input type="search" id="libraryQuery" /></label
+      ><label><input type="checkbox" id="libraryLocal" /> 只看已下载</label
+      ><select id="libraryList" size="9" aria-label="从者模型列表"></select
+      ><label><input type="checkbox" id="libraryWithScene" /> 同时加载镜头资源</label>
+      <fieldset id="libraryScene" hidden>
+        <legend>按需加载 · 留空表示不加载</legend>
+        <label
+          >普通镜头 Camera 组<input
+            id="libraryCamera"
+            placeholder="例如 465"
+            inputmode="numeric" /></label
+        ><label
+          >宝具演出编号（Sequence 和素材）<input
+            id="librarySequence"
+            list="libraryCandidates"
+            inputmode="numeric" /><datalist id="libraryCandidates"></datalist></label
+        ><label
+          >Motion 组（可选，用于查询普通镜头的发送状态）<input
+            id="libraryMotion"
+            inputmode="numeric" /></label
+        ><small id="libraryEvidence"></small>
+      </fieldset>
+      <p id="libraryStatus" role="status"></p>
+      <div class="libraryActions">
+        <button id="libraryReload">刷新列表</button
+        ><button id="libraryOpen" class="primary" disabled>打开模型</button
+        ><button id="libraryClose">关闭</button>
+      </div>
+      <a id="libraryLink" hidden target="_blank" rel="noopener">进入已准备好的模型编辑器 ↗</a>
+    </dialog>
+    <dialog id="result">
+      <div class="label">本地输出</div>
+      <h2 id="resultTitle"></h2>
+      <pre id="resultText"></pre>
+      <button id="closeDialog">关闭</button>
+    </dialog>
+    <input type="file" id="refFile" accept="video/*" hidden /><input
+      type="file"
+      id="skinFile"
+      accept="image/png"
+      hidden
+    /><input type="file" id="importPart" accept=".png,.fgopart,image/png" hidden /><input
+      type="file"
+      id="importPng"
+      accept="image/png"
+      hidden
+    />
+    <script type="module" src="app.js"></script>
+    <script type="module" src="library.js"></script>
+  </body>
+</html>
