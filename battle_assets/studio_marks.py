@@ -1,0 +1,143 @@
+"""Independent surface ink: a private scale pulse, or a material-only alpha pulse.
+The source material, source mesh and existing animation channels are never rewritten here.
+"""
+from __future__ import annotations
+from collections import defaultdict
+import base64, copy, io, math, re, struct, zlib
+import attrs
+from PIL import Image
+from UnityPy.helpers.MeshHelper import MeshHandler
+from contract import Bundle, require
+from analysis.spine_bridge.clip import decode_clip
+
+
+def ref(i): return {'m_FileID': 0, 'm_PathID': i}
+def xyz(q): return dict(zip('xyz', q))
+def crc(path): return zlib.crc32(path.encode('utf8'))
+def apply(bind, p): return [sum(bind[f'e{r}{c}']*p[c] for c in range(3))+bind[f'e{r}3'] for r in range(3)]
+
+
+def validate_marks(st, d):
+    marks=d['marks']; require(len(marks)<=8, '单次最多 8 个独立印记')
+    for k,v in marks.items():
+        require(re.fullmatch(r'mark_[a-z0-9_]{1,40}',k) and v.get('effect','scale') in ('scale','opacity','static') and v.get('scope','single') in ('single','all') and set(v)-{'effect','scope'}=={'label','source','over','png','uv','triangle','bary','clip','cycles','amplitude'},'印记格式不匹配')
+        p=st.by_part[v['source']]; require(p['inherit'] and not p['lock'], '印记必须绑定可编辑平面部件')
+        front=st.by_part[v['over']];require(front['mesh']==p['mesh'] and st.mapping['attachments'][front['name']]['rendererID']==st.mapping['attachments'][p['name']]['rendererID'] and st.pose_data['parts'].index(front)>=st.pose_data['parts'].index(p),'遮挡参考必须是同一渲染器上的前层')
+        require(v['source'] not in d['hidden'] and v['source'] not in d['skins'] and not any(str(i) in d['vertices'].get(p['mesh'],{}) for i in p['ids']), '印记底片被移除或改变形状：请先移除印记再重新定位')
+        require(isinstance(v['label'],str) and 0<len(v['label'])<=96 and v['clip'] in st.mapping['animations'],'印记名称或动作无效')
+        require(type(v['cycles']) is int and 1<=v['cycles']<=8 and type(v['amplitude']) in (int,float) and 0<=v['amplitude']<=(1 if v.get('effect')=='opacity' else .5),'透明度峰值限 0–100%，缩放限 0–50%，每段 1–8 次')
+        require(type(v['triangle']) is int and 0<=3*v['triangle']<len(p['triangles']),'印记中心不在网格内')
+        require(len(v['bary'])==3 and all(type(n) in (int,float) and 0<=n<=1 for n in v['bary']) and abs(sum(v['bary'])-1)<1e-5,'印记中心权重错误')
+        require(len(v['uv'])==2*len(p['ids']) and all(type(n) in (int,float) and abs(n)<2048 for n in v['uv']), '印记投影不匹配')
+        with Image.open(io.BytesIO(base64.b64decode(v['png'],validate=True))) as im:
+            require(im.format=='PNG' and min(im.size)>=4 and max(im.size)<=2048, '需要透明边界的 PNG（4–2048 像素）'); a=im.convert('RGBA').getchannel('A');box=a.getbbox();require(box and box[0]>0 and box[1]>0 and box[2]<im.width and box[3]<im.height,'印记的四边至少需留 1 像素透明边界')
+
+
+def add_pulses(tree, specs):
+    # Bindings partition streamed | dense | constant, not one array per bone.
+    muscle=tree['m_MuscleClip'];data=muscle['m_Clip']['data'];dense=data['m_DenseClip'];bs=tree['m_ClipBindingConstant']['genericBindings'];decoded=decode_clip(tree,{})
+    n=dense['m_CurveCount'];frames=dense['m_FrameCount'];split=data['m_StreamedClip']['curveCount']+n
+    require(n and frames>=2 and not muscle['m_ValueArrayReferencePose'] and all(x==-1 for x in muscle['m_IndexArray']), '此动作的压缩布局尚不能安全追加呼吸轨')
+    at=next((j for j,b in enumerate(decoded['bindings']) if b['scalarOffset']==split), len(bs) if split==len(muscle['m_ValueArrayDelta']) else -1);require(at>=0,'不能拆分绑定向量')
+    template=next(b for b in bs if b['typeID']==4 and b['attribute']==3 and not b['customType']);new=[]; old=dense['m_SampleArray']; samples=[]
+    paths={b['path'] for b in bs};require(len({h for h,_,_,_ in specs})==len(specs) and not any(h in paths for h,_,_,_ in specs),'印记动画路径冲突')
+    # Float material tracks use bit 31 plus the property CRC28. Keep the colour vector
+    # static: _Color.a also changes which pass handles a pixel in AlphaBlendSingleFlat.
+    # The shader applies _fade to opacity AND to its pass threshold.
+    delta=[]
+    for h,amp,cycles,mode in specs:
+        end=amp*(1-math.cos(math.tau*cycles))*.5
+        if mode=='opacity':
+            new.append(dict(template,path=h,typeID=137,attribute=(crc('_fade')&0x0fffffff)|0x80000000,customType=22))
+            delta.append({'m_Start':0.,'m_Stop':end})
+        else:
+            new.append(dict(template,path=h));delta.extend({'m_Start':1.,'m_Stop':1.+end} for _ in range(3))
+    dur=muscle['m_StopTime']-muscle['m_StartTime'];require(dur>0,'动作时长无效')
+    for f in range(frames):
+        samples.extend(old[f*n:(f+1)*n]);phase=max(0,min(1,(dense['m_BeginTime']+f/dense['m_SampleRate']-muscle['m_StartTime'])/dur))
+        for h,amp,cycles,mode in specs:
+            q=amp*(1-math.cos(math.tau*cycles*phase))*.5
+            if mode=='opacity':samples.append(q)
+            else:samples.extend([1+q]*3)
+    count=len(delta);bs[at:at]=new;dense.update(m_CurveCount=n+count,m_SampleArray=samples);muscle['m_ValueArrayDelta'][split:split]=delta
+    tree['m_MuscleClipSize']+=count*(4*frames+8)
+
+
+def build_marks(st, src, dest, edits):
+    b=Bundle(src,'actor');added=[];next_id=max(b.obj)+1;summary=[];clips=defaultdict(list)
+    def clone(o,t):
+        nonlocal next_id
+        require(next_id<2**63,'No free PathID');n=attrs.evolve(o,path_id=next_id,byte_start=0,byte_size=0,data=None);next_id+=1;o.assets_file.objects[n.path_id]=n;b.obj[n.path_id]=n;b.original[n.path_id]='new';b.edit(n,t);added.append(n.path_id);return n.path_id
+    parent_trees={}
+    def create_node(parent,name,layer,renderer=False,position=None):
+        par=b.obj[parent];pt=parent_trees.setdefault(parent,par.read_typetree());go=b.obj[pt['m_GameObject']['m_PathID']];gid=next_id;trid=gid+1
+        clone(go,{'m_Component':[{'component':ref(x)} for x in ([trid,trid+1] if renderer else [trid])],'m_Layer':layer,'m_Name':name,'m_Tag':0,'m_IsActive':True})
+        tr={'m_GameObject':ref(gid),'m_LocalRotation':dict(x=0,y=0,z=0,w=1),'m_LocalPosition':xyz(position or [0]*3),'m_LocalScale':xyz([1]*3),'m_Children':[],'m_Father':ref(parent)}
+        clone(par,tr);pt['m_Children'].append(ref(trid));b.edit(par,pt);return gid,trid
+    bones={x['pathID']:x for x in st.mapping['bones']}
+    for key,v in edits.items():
+        p=st.by_part[v['source']];att=st.mapping['attachments'][p['name']];ro=b.obj[int(att['rendererID'])];rt=ro.read_typetree();go=b.obj[rt['m_GameObject']['m_PathID']].read_typetree();parent=go['m_Component'][0]['component']['m_PathID'];layer=go['m_Layer'];name='studio_'+key
+        tex=b.obj[int(att['textureID'])];tt=tex.read_typetree()
+        with Image.open(io.BytesIO(base64.b64decode(v['png']))) as im:
+            pixels=im.convert('RGBA').transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes();tt.update(m_Name=name,m_Width=im.width,m_Height=im.height,m_TextureFormat=4,m_MipCount=1,m_CompleteImageSize=len(pixels),m_StreamData={'path':'','offset':0,'size':0});tt['image data']=pixels
+        tt['m_TextureSettings'].update(m_WrapU=1,m_WrapV=1,m_WrapW=1);tid=clone(tex,tt);mat=b.obj[int(att['materialID'])];mt=mat.read_typetree();mt['m_Name']=name;main=next(val for k,val in mt['m_SavedProperties']['m_TexEnvs'] if k=='_MainTex');require(main['m_Texture']==ref(tex.path_id),'Unsupported source shader');main.update(m_Texture=ref(tid),m_Scale={'x':1.,'y':1.},m_Offset={'x':0.,'y':0.});
+        # Draw after the source skin; its actual AlphaBlendSingleFlat shader depth-tests both passes.
+        # Do not force an always-on-top overlay: closer hair and equipment must still occlude it.
+        queue=mt['m_CustomRenderQueue']
+        if queue<0:
+            shader=b.obj[mt['m_Shader']['m_PathID']].read_typetree()['m_ParsedForm'];require(all(dict(sub['m_Tags']['tags']).get('QUEUE')=='Transparent' for sub in shader['m_SubShaders']),'无法判定底片材质的实际绘制顺序');queue=3000
+        mode=v.get('effect','scale')
+        if mode=='opacity':
+            shader=b.obj[mt['m_Shader']['m_PathID']].read_typetree()['m_ParsedForm'];require(shader['m_Name']=='FGO_CH/AlphaBlendSingleFlat','此材质尚未验证透明度播放')
+            props=mt['m_SavedProperties'];require(any(k=='_fade' for k,_ in props['m_Floats']),'印记材质缺少 _fade 参数')
+            # Neutral tint preserves the imported artwork; the source body material stays untouched.
+            color=next(c for k,c in props['m_Colors'] if k=='_Color');color.update(r=1.,g=1.,b=1.,a=1.)
+            props['m_Floats']=[(k,0. if k=='_fade' else val) for k,val in props['m_Floats']]
+        if mode=='static':
+            props=mt['m_SavedProperties'];props['m_Floats']=[(k,1. if k=='_fade' else val) for k,val in props['m_Floats']]
+            for k,c in props['m_Colors']:
+                if k=='_Color':c.update(r=1.,g=1.,b=1.,a=1.)
+        mt['m_CustomRenderQueue']=queue+1;mid=clone(mat,mt)
+        mesh=b.obj[int(p['mesh'])];t=mesh.read_typetree();h=MeshHandler(mesh.read());h.process();ids=p['ids'];positions=[list(h.m_Vertices[i]) for i in ids];tri=p['triangles'][3*v['triangle']:3*v['triangle']+3];pivot=[sum(positions[i][a]*w for i,w in zip(tri,v['bary'])) for a in range(3)]
+        source_w=[h.m_BoneWeights[i] for i in ids];source_b=[h.m_BoneIndices[i] for i in ids];used=sorted({bone for ii,ww in zip(source_b,source_w) for bone,w in zip(ii,ww) if w>0});remap={old:n for n,old in enumerate(used)};binds=[];helpers=[];hashes=[];boxes=[];paths=[]
+        for old in used:
+            pid=rt['m_Bones'][old]['m_PathID'];bone=bones[str(pid)];parentpath=bone['relativePath'];require(crc(parentpath)==t['m_BoneNameHashes'][old],'骨路径哈希不匹配');path=parentpath+'/'+name+'_pivot';bm=copy.deepcopy(t['m_BindPose'][old]);anchor=apply(bm,pivot)
+            if mode in ('static','opacity'):
+                # Keep the source's exact skin; neither mode needs helper bones.
+                helpers.append(pid);binds.append(bm);hashes.append(t['m_BoneNameHashes'][old]);boxes.append(copy.deepcopy(t['m_BonesAABB'][old]));continue
+            _,helper=create_node(pid,name+'_pivot',layer,position=anchor)
+            for row in range(3):bm[f'e{row}3']-=anchor[row]
+            binds.append(bm);helpers.append(helper);hashes.append(crc(path));paths.append(path)
+            coords=[apply(bm,pos) for pos,ii,ww in zip(positions,source_b,source_w) if any(i==old and w>0 for i,w in zip(ii,ww))];boxes.append({'m_Min':xyz([min(x[r] for x in coords)-.1 for r in range(3)]),'m_Max':xyz([max(x[r] for x in coords)+.1 for r in range(3)])})
+        lookup={i:j for j,i in enumerate(ids)};wanted={tuple(sorted(ids[i] for i in p['triangles'][j:j+3])) for j in range(0,len(p['triangles']),3)};faces=[f for sub in h.get_triangles() for f in sub if tuple(sorted(f)) in wanted];require(len(faces)==len(wanted),'印记底片三角面不完整');indices=[lookup[i] for f in faces for i in f]
+        # Keep the underlying p167 weights, but clear the second opaque skin sheet (p195).
+        depth_delta=min(0.,st.mapping['attachments'][v['over']]['depth']-att['depth'])-.00002
+        for pos in positions:pos[0]+=depth_delta
+        raw=b''.join(struct.pack('<3f2f4f4I',*pos,u,1-vv,*ww,*(remap[i] if w>0 else 0 for i,w in zip(ii,ww))) for pos,u,vv,ww,ii in zip(positions,v['uv'][::2],v['uv'][1::2],source_w,source_b))
+        ch=[dict(stream=0,offset=0,format=0,dimension=0) for _ in range(14)]
+        for j,off,fmt,n in ((0,0,0,3),(4,12,0,2),(12,20,0,4),(13,36,10,4)):ch[j].update(offset=off,format=fmt,dimension=n)
+        lo=[min(pos[i] for pos in positions) for i in range(3)];hi=[max(pos[i] for pos in positions) for i in range(3)];box={'m_Center':xyz([(x+y)/2 for x,y in zip(lo,hi)]),'m_Extent':xyz([(y-x)/2+.05 for x,y in zip(lo,hi)])}
+        t.update(m_Name=name,m_BindPose=binds,m_BoneNameHashes=hashes,m_BonesAABB=boxes,m_VariableBoneCountWeights={'m_Data':[]},m_IndexFormat=0,m_IndexBuffer=struct.pack('<%dH'%len(indices),*indices),m_VertexData={'m_VertexCount':len(ids),'m_Channels':ch,'m_DataSize':raw},m_LocalAABB=box,m_SubMeshes=[dict(firstByte=0,indexCount=len(indices),topology=0,baseVertex=0,firstVertex=0,vertexCount=len(ids),localAABB=box)],m_StreamData=dict(offset=0,size=0,path=''))
+        require(not any(t['m_Shapes'].values()) and not any(x.get('m_NumItems') for x in t['m_CompressedMesh'].values() if isinstance(x,dict)),'不支持压缩或带形变的底片')
+        mesh_id=clone(mesh,t);gid,trid=create_node(parent,name,layer,True);rt.update(m_GameObject=ref(gid),m_Mesh=ref(mesh_id),m_Materials=[ref(mid)],m_Bones=[ref(i) for i in helpers],m_CastShadows=0,m_ReceiveShadows=0,m_BlendShapeWeights=[]);rid=clone(ro,rt)
+        if mode=='opacity':
+            path=bones[str(parent)]['relativePath']+'/'+name;paths.append(path)
+        # One renderer/skin, many clips. Use the original tempo in one-shots; only
+        # snap looping clips to an integer number of periods so the seam is blue.
+        animations=st.mapping['animations'];scope=v.get('scope','single');targets=[] if mode=='static' else list(animations) if scope=='all' else [v['clip']]
+        reference=animations[v['clip']]['duration'];require(reference>0,'呼吸参照动作时长无效')
+        for target in targets:
+            cycles=v['cycles']
+            if target!=v['clip']:
+                cycles*=animations[target]['duration']/reference
+                if st.clip_loops[target]:cycles=max(1,math.floor(cycles+.5))
+            clips[target].extend((crc(path),v['amplitude'],cycles,mode) for path in paths)
+        summary.append(dict(scope=scope,clips=targets,effect=mode,bindingProperty='material._fade' if mode=='opacity' else 'm_LocalScale' if mode=='scale' else None,key=key,source=p['name'],over=v['over'],depthDelta=depth_delta,clip=v['clip'],renderer=str(rid),mesh=str(mesh_id),helpers=[] if mode!='scale' else [str(i) for i in helpers],rendererBones=[str(i) for i in helpers],texture=str(tid),material=str(mid),paths=paths,sourceBoneIndices=used,vertices=len(ids),faces=len(faces),amplitude=v['amplitude'],cycles=v['cycles']))
+    for clip,specs in clips.items():
+        o=b.obj[int(st.mapping['animations'][clip]['pathID'])];t=o.read_typetree();add_pulses(t,specs);b.edit(o,t)
+    abo=b.of('AssetBundle')[0];ab=abo.read_typetree();old=ab['m_PreloadTable'];table=[];matched=0
+    for _,entry in ab['m_Container']:
+        seg=old[entry['preloadIndex']:entry['preloadIndex']+entry['preloadSize']];entry['preloadIndex']=len(table)
+        if str(entry['asset']['m_PathID'])==st.mapping['sourceRoot']['gameObjectID']:seg=seg+[ref(i) for i in added];matched+=1
+        entry['preloadSize']=len(seg);table.extend(seg)
+    require(matched,'Prefab missing');ab['m_PreloadTable']=table;b.edit(abo,ab);raw,report=b.encode();dest.write_bytes(raw);return report|{'marks':summary,'runtimePlaybackVerified':False}

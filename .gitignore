@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+battle_assets/toolbox-bridge/obj/
+battle_assets/toolbox-bridge/bin/
+tests/.output/

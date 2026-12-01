@@ -1,0 +1,18 @@
+"""Open the sample with one click, or explicitly select other exported projects."""
+import sys,tkinter as tk
+from tkinter import filedialog,messagebox
+from pathlib import Path
+from visual_studio import EX,ROOT,serve
+if __name__=='__main__':
+    root=tk.Tk();root.withdraw();m,n=EX/'model-205420',EX/'np-205420'
+    try:
+        if '--choose' in sys.argv:
+            value=filedialog.askdirectory(title='选择角色工程（含 mapping.json 和 editable 文件夹）',initialdir=EX); 
+            if not value:sys.exit(0)
+            m=Path(value);n=None
+            if messagebox.askyesno('宝具工程','同时加载对应的宝具和镜头工程？\n只编辑角色模型时请选择“否”。'):
+                value=filedialog.askdirectory(title='选择宝具工程（含 edit.json 和 source 文件夹）',initialdir=EX)
+                if not value:sys.exit(0)
+                n=Path(value)
+        root.destroy();serve(m,n,ROOT/'改模输出/可视化编辑',True)
+    except Exception as ex:messagebox.showerror('无法打开可视化编辑器',str(ex))

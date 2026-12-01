@@ -1,0 +1,4 @@
+interface:
+  display_name: "FGO 战斗美术编辑器"
+  short_description: "用 FGO 编辑器为灵衣制作 PNG 轮廓附件、同尺度试装，编辑动作与宝具镜头"
+  default_prompt: "使用 $fgo-battle-editor，教我把透明 PNG 做成保留镂空的单骨附件，在角色上试装，并说明怎样校验导出。"
