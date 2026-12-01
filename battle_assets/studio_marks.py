@@ -5,15 +5,11 @@ The source material, source mesh and existing animation channels are never rewri
 from __future__ import annotations
 from collections import defaultdict
 import base64, copy, io, math, re, struct, zlib
-import attrs
 from PIL import Image
 from UnityPy.helpers.MeshHelper import MeshHandler
-from contract import Bundle, require
+from contract import Bundle, ref, require
+from geometry import part_faces
 from analysis.spine_bridge.clip import decode_clip
-
-
-def ref(i):
-    return {'m_FileID': 0, 'm_PathID': i}
 
 
 def xyz(q):
@@ -187,32 +183,19 @@ def add_pulses(tree, specs):
 
 def build_marks(st, src, dest, edits):
     b = Bundle(src, 'actor')
-    added = []
-    next_id = max(b.obj) + 1
     summary = []
     clips = defaultdict(list)
-
-    def clone(o, t):
-        nonlocal next_id
-        require(next_id < 2**63, 'No free PathID')
-        n = attrs.evolve(o, path_id=next_id, byte_start=0, byte_size=0, data=None)
-        next_id += 1
-        o.assets_file.objects[n.path_id] = n
-        b.obj[n.path_id] = n
-        b.original[n.path_id] = 'new'
-        b.edit(n, t)
-        added.append(n.path_id)
-        return n.path_id
-
     parent_trees = {}
 
     def create_node(parent, name, layer, renderer=False, position=None):
         par = b.obj[parent]
         pt = parent_trees.setdefault(parent, par.read_typetree())
         go = b.obj[pt['m_GameObject']['m_PathID']]
-        gid = next_id
+        # The GameObject and its Transform are the next two clones. With renderer=True the
+        # caller must clone the renderer right after this returns, so it gets trid + 1.
+        gid = b.next_id
         trid = gid + 1
-        clone(
+        b.clone(
             go,
             {
                 'm_Component': [
@@ -232,7 +215,7 @@ def build_marks(st, src, dest, edits):
             'm_Children': [],
             'm_Father': ref(parent),
         }
-        clone(par, tr)
+        b.clone(par, tr)
         pt['m_Children'].append(ref(trid))
         b.edit(par, pt)
         return gid, trid
@@ -262,7 +245,7 @@ def build_marks(st, src, dest, edits):
             )
             tt['image data'] = pixels
         tt['m_TextureSettings'].update(m_WrapU=1, m_WrapV=1, m_WrapW=1)
-        tid = clone(tex, tt)
+        tid = b.clone(tex, tt)
         mat = b.obj[int(att['materialID'])]
         mt = mat.read_typetree()
         mt['m_Name'] = name
@@ -299,7 +282,7 @@ def build_marks(st, src, dest, edits):
                 if k == '_Color':
                     c.update(r=1.0, g=1.0, b=1.0, a=1.0)
         mt['m_CustomRenderQueue'] = queue + 1
-        mid = clone(mat, mt)
+        mid = b.clone(mat, mt)
         mesh = b.obj[int(p['mesh'])]
         t = mesh.read_typetree()
         h = MeshHandler(mesh.read())
@@ -353,10 +336,7 @@ def build_marks(st, src, dest, edits):
                 }
             )
         lookup = {i: j for j, i in enumerate(ids)}
-        wanted = {
-            tuple(sorted(ids[i] for i in p['triangles'][j : j + 3]))
-            for j in range(0, len(p['triangles']), 3)
-        }
+        wanted = set(part_faces(p))
         faces = [f for sub in h.get_triangles() for f in sub if tuple(sorted(f)) in wanted]
         require(len(faces) == len(wanted), '印记底片三角面不完整')
         indices = [lookup[i] for f in faces for i in f]
@@ -418,7 +398,7 @@ def build_marks(st, src, dest, edits):
             ),
             '不支持压缩或带形变的底片',
         )
-        mesh_id = clone(mesh, t)
+        mesh_id = b.clone(mesh, t)
         gid, trid = create_node(parent, name, layer, True)
         rt.update(
             m_GameObject=ref(gid),
@@ -429,7 +409,7 @@ def build_marks(st, src, dest, edits):
             m_ReceiveShadows=0,
             m_BlendShapeWeights=[],
         )
-        rid = clone(ro, rt)
+        rid = b.clone(ro, rt)
         if mode == 'opacity':
             path = bones[str(parent)]['relativePath'] + '/' + name
             paths.append(path)
@@ -481,22 +461,7 @@ def build_marks(st, src, dest, edits):
         t = o.read_typetree()
         add_pulses(t, specs)
         b.edit(o, t)
-    abo = b.of('AssetBundle')[0]
-    ab = abo.read_typetree()
-    old = ab['m_PreloadTable']
-    table = []
-    matched = 0
-    for _, entry in ab['m_Container']:
-        seg = old[entry['preloadIndex'] : entry['preloadIndex'] + entry['preloadSize']]
-        entry['preloadIndex'] = len(table)
-        if str(entry['asset']['m_PathID']) == st.mapping['sourceRoot']['gameObjectID']:
-            seg = seg + [ref(i) for i in added]
-            matched += 1
-        entry['preloadSize'] = len(seg)
-        table.extend(seg)
-    require(matched, 'Prefab missing')
-    ab['m_PreloadTable'] = table
-    b.edit(abo, ab)
+    b.preload_with(st.mapping['sourceRoot']['gameObjectID'], 'Prefab missing')
     raw, report = b.encode()
     dest.write_bytes(raw)
     return report | {'marks': summary, 'runtimePlaybackVerified': False}

@@ -11,6 +11,12 @@ sys.path[:0]=[str(ROOT),str(ROOT/'analysis/unity-deps')]  # fmt: skip
 from analysis.spine_bridge.bundle import load_bundle
 from analysis.spine_bridge.common import require, sha, read_json
 from PIL import Image
+import attrs
+
+
+def ref(i):
+    """A same-file object reference (PPtr) as it appears in a typetree."""
+    return {'m_FileID': 0, 'm_PathID': i}
 
 
 class Bundle:
@@ -37,6 +43,9 @@ class Bundle:
             f'Wrong {role} bundle: {self.name}',
         )
         self.id = self.name.split('@')[-1].split('.')[0]
+        # Objects created by clone(), in creation order, and the PathID the next one gets.
+        self.added = []
+        self.next_id = max(self.obj) + 1
 
     def of(self, k):
         return [o for o in self.obj.values() if o.type.name == k]
@@ -58,6 +67,38 @@ class Bundle:
 
     def edit(self, o, tree):
         self.changed[o.path_id] = sha(o.save_typetree(tree))
+
+    def clone(self, o, tree):
+        """Add a copy of object o with the given typetree under a new PathID; returns the PathID."""
+        require(self.next_id < 2**63, 'No free PathID')
+        n = attrs.evolve(o, path_id=self.next_id, byte_start=0, byte_size=0, data=None)
+        self.next_id += 1
+        o.assets_file.objects[n.path_id] = n
+        self.obj[n.path_id] = n
+        self.original[n.path_id] = 'new'
+        self.edit(n, tree)
+        self.added.append(n.path_id)
+        return n.path_id
+
+    def preload_with(self, prefab_id, missing):
+        """Append every cloned object to the preload range of the prefab whose GameObject is
+        prefab_id, so Unity loads them with it. Fails with `missing` if no entry matches."""
+        abo = self.of('AssetBundle')[0]
+        ab = abo.read_typetree()
+        old = ab['m_PreloadTable']
+        table = []
+        matched = False
+        for _, entry in ab['m_Container']:
+            seg = old[entry['preloadIndex'] : entry['preloadIndex'] + entry['preloadSize']]
+            entry['preloadIndex'] = len(table)
+            if str(entry['asset']['m_PathID']) == prefab_id:
+                seg = seg + [ref(i) for i in self.added]
+                matched = True
+            entry['preloadSize'] = len(seg)
+            table.extend(seg)
+        require(matched, missing)
+        ab['m_PreloadTable'] = table
+        self.edit(abo, ab)
 
     def encode(self):
         raw = self.env.file.save(packer='lz4') if self.changed else self.raw

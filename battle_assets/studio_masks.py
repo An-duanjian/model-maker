@@ -1,9 +1,9 @@
 """Persistent renderer-local hiding. No animation keys, erased atlas pixels or deleted faces."""
 
 from collections import Counter, defaultdict
-import copy, re, struct
-import attrs
-from contract import Bundle, require
+import copy, re
+from contract import Bundle, ref, require
+from geometry import index_format, part_faces, submesh_faces
 
 
 def groups(st):
@@ -36,34 +36,13 @@ def groups(st):
 
 def build_masks(st, src, dest, selection):
     b = Bundle(src, 'actor')
-    nextid = max(b.obj) + 1
-    added = []
     targets = defaultdict(lambda: defaultdict(Counter))
     summary = []
-    ref = lambda i: {'m_FileID': 0, 'm_PathID': i}
-
-    def clone(o, t):
-        nonlocal nextid
-        require(nextid < 2**63, 'No free PathID')
-        n = attrs.evolve(o, path_id=nextid, byte_start=0, byte_size=0, data=None)
-        nextid += 1
-        o.assets_file.objects[n.path_id] = n
-        b.obj[n.path_id] = n
-        b.original[n.path_id] = 'new'
-        b.edit(n, t)
-        added.append(n.path_id)
-        return n.path_id
-
     for key in selection:
         for p in st.mask_groups[key]:
             a = st.mapping['attachments'][p['name']]
             si = int(re.search(r'__s(\d+)_p\d+$', key)[1])
-            faces = targets[int(a['rendererID'])][si]
-            ids = p['ids']
-            idx = p['triangles']
-            faces.update(
-                tuple(sorted(ids[j] for j in idx[k : k + 3])) for k in range(0, len(idx), 3)
-            )
+            targets[int(a['rendererID'])][si].update(part_faces(p))
     for rid, slots in targets.items():
         ro = b.obj[rid]
         rt = ro.read_typetree()
@@ -72,8 +51,7 @@ def build_masks(st, src, dest, selection):
         subs = t['m_SubMeshes']
         require(len(subs) == len(rt['m_Materials']), '无法唯一对应渲染材质槽')
         raw = bytes(t['m_IndexBuffer'])
-        stride = 4 if t['m_IndexFormat'] else 2
-        fmt = '<3' + ('I' if stride == 4 else 'H')
+        stride, fmt = index_format(t)
         buf = bytearray()
         extra = []
         faces_n = 0
@@ -84,6 +62,7 @@ def build_masks(st, src, dest, selection):
                 sub['topology'] == 0 and n % 3 == 0 and off + n * stride <= len(raw),
                 '非三角面索引暂不支持',
             )
+            faces = submesh_faces(raw, sub, stride, fmt)
             sub['firstByte'] = len(buf)
             if i not in slots:
                 buf.extend(raw[off : off + n * stride])
@@ -91,9 +70,7 @@ def build_masks(st, src, dest, selection):
             want = slots[i]
             masked = bytearray()
             separate = copy.deepcopy(sub)
-            for j in range(off, off + n * stride, 3 * stride):
-                data = raw[j : j + 3 * stride]
-                key = tuple(sorted(x + sub.get('baseVertex', 0) for x in struct.unpack(fmt, data)))
+            for data, _, key in faces:
                 if want[key]:
                     masked.extend(data)
                     want[key] -= 1
@@ -131,18 +108,18 @@ def build_masks(st, src, dest, selection):
                 m_StreamData={'path': '', 'offset': 0, 'size': 0},
             )
             tt['image data'] = bytes(16)
-            main['m_Texture'] = ref(clone(tex, tt))
+            main['m_Texture'] = ref(b.clone(tex, tt))
             mt['m_Name'] = 'studio_hidden_' + str(i)
             dict(props['m_Colors'])['_AddColor'].update(r=0.0, g=0.0, b=0.0, a=0.0)
             props['m_Floats'] = [
                 (k, {'_fade': 1.0, '_BlendSrc': 5.0, '_BlendDst': 10.0}.get(k, v))
                 for k, v in props['m_Floats']
             ]
-            rt['m_Materials'].append(ref(clone(mat, mt)))
+            rt['m_Materials'].append(ref(b.clone(mat, mt)))
         t['m_Name'] += '__studio_mask'
         t['m_IndexBuffer'] = bytes(buf)
         require(len(buf) == sum(s['indexCount'] for s in subs) * stride, '索引区范围不一致')
-        rt['m_Mesh'] = ref(clone(mesh, t))
+        rt['m_Mesh'] = ref(b.clone(mesh, t))
         b.edit(ro, rt)
         summary.append(
             dict(
@@ -152,22 +129,7 @@ def build_masks(st, src, dest, selection):
                 maskedFaces=faces_n,
             )
         )
-    abo = b.of('AssetBundle')[0]
-    ab = abo.read_typetree()
-    old = ab['m_PreloadTable']
-    table = []
-    matched = False
-    for _, entry in ab['m_Container']:
-        seg = old[entry['preloadIndex'] : entry['preloadIndex'] + entry['preloadSize']]
-        entry['preloadIndex'] = len(table)
-        if str(entry['asset']['m_PathID']) == st.mapping['sourceRoot']['gameObjectID']:
-            seg = seg + [ref(i) for i in added]
-            matched = True
-        entry['preloadSize'] = len(seg)
-        table.extend(seg)
-    require(matched, '缺失角色预制体')
-    ab['m_PreloadTable'] = table
-    b.edit(abo, ab)
+    b.preload_with(st.mapping['sourceRoot']['gameObjectID'], '缺失角色预制体')
     raw, report = b.encode()
     dest.write_bytes(raw)
     return report | {

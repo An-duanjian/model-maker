@@ -2,9 +2,9 @@
 
 import base64, copy, io, math, struct
 from collections import Counter, defaultdict, deque
-import attrs
 from PIL import Image
-from contract import Bundle, require, sha
+from contract import Bundle, ref, require, sha
+from geometry import index_format, part_faces, submesh_faces
 from analysis.spine_bridge.writeback import patch_mesh
 from UnityPy.helpers.MeshHelper import MeshHandler
 
@@ -101,27 +101,8 @@ def validate_skin(p, ed):
 
 def inherit_build(st, src, dest, edits):
     b = Bundle(src, 'actor')
-    original = set(b.obj)
-    next_id = max(original) + 1
-    newids = []
     by = defaultdict(list)
     summary = []
-
-    def clone(o, t):
-        nonlocal next_id
-        require(next_id < 2**63, 'No free PathID')
-        n = attrs.evolve(o, path_id=next_id, byte_start=0, byte_size=0, data=None)
-        next_id += 1
-        o.assets_file.objects[n.path_id] = n
-        b.obj[n.path_id] = n
-        b.original[n.path_id] = 'new'
-        b.edit(n, t)
-        newids.append(n.path_id)
-        return n.path_id
-
-    def ref(i):
-        return {'m_FileID': 0, 'm_PathID': i}
-
     for name, e in edits.items():
         p = st.by_part[name]
         validate_skin(p, e)
@@ -144,12 +125,12 @@ def inherit_build(st, src, dest, edits):
                 m_StreamData={'path': '', 'offset': 0, 'size': 0},
             )
             tt['image data'] = pixels
-        tid = clone(tex, tt)
+        tid = b.clone(tex, tt)
         mt['m_Name'] = nm
         main = next(v for k, v in mt['m_SavedProperties']['m_TexEnvs'] if k == '_MainTex')
         require(main['m_Texture'] == ref(tex.path_id), 'Not a dedicated _MainTex slot')
         main.update(m_Texture=ref(tid), m_Scale={'x': 1.0, 'y': 1.0}, m_Offset={'x': 0.0, 'y': 0.0})
-        mid = clone(mat, mt)
+        mid = b.clone(mat, mt)
         by[p['mesh']].append((p, e, mid, int(a['materialID'])))
     for mid, items in by.items():
         o = b.obj[int(mid)]
@@ -167,16 +148,12 @@ def inherit_build(st, src, dest, edits):
         vpos = st.mesh[mid]['positions']
         origsubs = t['m_SubMeshes']
         index = bytes(t['m_IndexBuffer'])
-        s = 4 if t.get('m_IndexFormat') else 2
-        fmt = '<3' + ('I' if s == 4 else 'H')
+        s, fmt = index_format(t)
         for j, (p, e, _, __) in enumerate(items):
-            ids = p['ids']
-            tr = p['triangles']
-            for k in range(0, len(tr), 3):
-                key = tuple(sorted(ids[v] for v in tr[k : k + 3]))
+            for key in part_faces(p):
                 require(key not in targets, 'Shared face')
                 targets[key] = j
-            for i, (dy, dz) in zip(ids, p['spanYZ']):
+            for i, (dy, dz) in zip(p['ids'], p['spanYZ']):
                 x, y, z = vpos[i]
                 pos[i] = [x, y + dy * (e['high'] - 1), z + dz * (e['wide'] - 1)]
         patch_mesh(t, o, pos)
@@ -194,15 +171,14 @@ def inherit_build(st, src, dest, edits):
         out = bytearray()
         initial = len(origsubs)
         for si, sub in enumerate(origsubs):
-            start, n = sub['firstByte'], sub['indexCount']
+            n = sub['indexCount']
             require(sub['topology'] == 0 and n % 3 == 0, 'Not triangle geometry')
+            faces = submesh_faces(index, sub, s, fmt)
             sub['firstByte'] = len(out)
-            for k in range(start, start + n * s, 3 * s):
-                face = struct.unpack_from(fmt, index, k)
-                key = tuple(sorted(v + sub['baseVertex'] for v in face))
+            for data, face, key in faces:
                 j = targets.pop(key, None)
                 if j is None:
-                    out.extend(index[k : k + 3 * s])
+                    out.extend(data)
                     continue
                 require(si_by.setdefault(j, si) == si, 'Part spans multiple material slots')
                 add_indices[j].append(face)
@@ -240,25 +216,10 @@ def inherit_build(st, src, dest, edits):
             for j, (p, e, _, __) in enumerate(items)
         )
     # Add the private texture/material to the selected prefab preload range, keep all original objects.
-    abo = next(iter(b.of('AssetBundle')))
-    ab = abo.read_typetree()
-    tbl = ab['m_PreloadTable']
-    rebuilt = []
-    matched = 0
-    for k, entry in ab['m_Container']:
-        refs = tbl[entry['preloadIndex'] : entry['preloadIndex'] + entry['preloadSize']]
-        entry['preloadIndex'] = len(rebuilt)
-        if str(entry['asset']['m_PathID']) == st.mapping['sourceRoot']['gameObjectID']:
-            refs = refs + [ref(i) for i in newids]
-            matched += 1
-        entry['preloadSize'] = len(refs)
-        rebuilt.extend(refs)
-    require(matched, 'Missing source prefab')
-    ab['m_PreloadTable'] = rebuilt
-    b.edit(abo, ab)
+    b.preload_with(st.mapping['sourceRoot']['gameObjectID'], 'Missing source prefab')
     raw, report = b.encode()
     dest.write_bytes(raw)
-    return report | {'addedObjects': list(map(str, newids)), 'parts': summary}
+    return report | {'addedObjects': list(map(str, b.added)), 'parts': summary}
 
 
 def usage(camera, motion=None):

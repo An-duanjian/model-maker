@@ -423,7 +423,10 @@ def build_case(st, d) -> dict:
         result = st.build(copy.deepcopy(d))
     except Exception as e:  # noqa: BLE001
         return {'error': SCRUB(f'{type(e).__name__}: {e}')}
-    return {'ok': SCRUB(plain(result)), 'files': tree(result['output'], skip=('inputs',))}
+    inputs = tree(Path(result['output']) / 'inputs')
+    return {'ok': SCRUB(plain(result)), 'files': tree(result['output'], skip=('inputs',)),
+            # Intermediate stage bundles: their names show which stages ran and in what order.
+            'inputs': {'names': sorted(inputs), 'digest': digest(inputs)}}
 
 
 def check_studio(results: dict, out: Path, valid: dict, invalid: dict) -> None:

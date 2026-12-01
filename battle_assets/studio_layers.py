@@ -1,9 +1,10 @@
 """Projected rig parts, rigid attachments and linked uSequencer property curves."""
 
 from collections import Counter, defaultdict
-import base64, io, math, re, struct
+import base64, io, math, re
 from pathlib import Path
 from contract import Bundle, require, read_json
+from geometry import index_format, part_faces, submesh_faces
 from PIL import Image
 
 RULES = [
@@ -98,16 +99,12 @@ def remove_parts(src, dst, parts):
     by = defaultdict(Counter)
     total = 0
     for p in parts:
-        tri, ids = p['triangles'], p['ids']
-        by[p['mesh']].update(
-            tuple(sorted(ids[i] for i in tri[j : j + 3])) for j in range(0, len(tri), 3)
-        )
+        by[p['mesh']].update(part_faces(p))
     for mid, remaining in by.items():
         obj = bundle.obj[int(mid)]
         t = obj.read_typetree()
         raw = bytes(t['m_IndexBuffer'])
-        stride = 4 if t.get('m_IndexFormat', 0) else 2
-        fmt = '<3' + ('I' if stride == 4 else 'H')
+        stride, fmt = index_format(t)
         out = bytearray()
         for sub in t['m_SubMeshes']:
             start, n = sub['firstByte'], sub['indexCount']
@@ -115,19 +112,15 @@ def remove_parts(src, dst, parts):
                 sub['topology'] == 0 and n % 3 == 0 and start + n * stride <= len(raw),
                 'Only complete triangle submeshes supported',
             )
+            faces = submesh_faces(raw, sub, stride, fmt)
             sub['firstByte'] = len(out)
-            kept = 0
-            for off in range(start, start + n * stride, 3 * stride):
-                trip = tuple(
-                    sorted(i + sub.get('baseVertex', 0) for i in struct.unpack_from(fmt, raw, off))
-                )
-                if remaining[trip]:
-                    remaining[trip] -= 1
+            for data, _, key in faces:
+                if remaining[key]:
+                    remaining[key] -= 1
                     total += 1
                 else:
-                    out.extend(raw[off : off + stride * 3])
-                    kept += 3
-            sub['indexCount'] = kept
+                    out.extend(data)
+            sub['indexCount'] = (len(out) - sub['firstByte']) // stride
         require(not +remaining, 'Unmatched source faces: cannot remove this part')
         t['m_IndexBuffer'] = bytes(out)
         bundle.edit(obj, t)

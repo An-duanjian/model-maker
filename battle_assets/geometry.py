@@ -21,6 +21,32 @@ def mesh_geometry(o):
     ]
 
 
+def part_faces(p):
+    """Each triangle of a rig part, as the sorted triple of its mesh vertex indices."""
+    ids, tri = p['ids'], p['triangles']
+    return (tuple(sorted(ids[i] for i in tri[j : j + 3])) for j in range(0, len(tri), 3))
+
+
+def index_format(t):
+    """Bytes per index and the struct format of one triangle in a Mesh typetree."""
+    stride = 4 if t.get('m_IndexFormat') else 2
+    return stride, '<3' + ('I' if stride == 4 else 'H')
+
+
+def submesh_faces(raw, sub, stride, fmt):
+    """Yield (bytes, indices, key) for each triangle of one submesh in index buffer raw.
+    key is the sorted triple of mesh vertex indices, comparable with part_faces().
+    The submesh range is read now, so the caller may rewrite sub while iterating."""
+    start, count, base = sub['firstByte'], sub['indexCount'], sub.get('baseVertex', 0)
+
+    def faces():
+        for k in range(start, start + count * stride, 3 * stride):
+            face = struct.unpack_from(fmt, raw, k)
+            yield raw[k : k + 3 * stride], face, tuple(sorted(v + base for v in face))
+
+    return faces()
+
+
 def obj_export(src, role, id, dest):
     from battle_assets import fresh
 
