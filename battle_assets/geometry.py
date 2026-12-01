@@ -2,7 +2,7 @@
 
 from pathlib import Path
 import math, struct
-from contract import Bundle, require, sha, read_json
+from contract import Bundle, require, sha
 from analysis.spine_bridge.writeback import patch_mesh
 from UnityPy.helpers.MeshHelper import MeshHandler
 

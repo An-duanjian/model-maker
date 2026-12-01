@@ -1,9 +1,8 @@
 """Offline Unity asset contract. No device, cache installation, native hooks, or network."""
 
 from __future__ import annotations
-import copy, math, re, struct, sys
+import math, re, struct, sys
 from pathlib import Path
-from collections import Counter
 
 ROOT = Path(__file__).resolve().parents[2]
 # Keep the next line verbatim: portable-release/build_portable.py replaces it by exact text.

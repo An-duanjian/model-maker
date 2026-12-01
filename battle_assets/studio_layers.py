@@ -2,8 +2,7 @@
 
 from collections import Counter, defaultdict
 import base64, io, math, re
-from pathlib import Path
-from contract import Bundle, require, read_json
+from contract import Bundle, require
 from geometry import index_format, part_faces, submesh_faces
 from PIL import Image
 

@@ -127,7 +127,6 @@ class Studio:
             )
         self.fp = self._fingerprint()
         self._open_output(Path(output).resolve() / self.fp[:16])
-        self.lock = threading.Lock()
         self.busy = threading.Lock()
         self.pose_data = rig(self.doc, self.mapping, 'm')
         self.by_part = {p['name']: p for p in self.pose_data['parts']}

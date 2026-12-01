@@ -3,7 +3,7 @@
 import base64, copy, io, math, struct
 from collections import Counter, defaultdict, deque
 from PIL import Image
-from contract import Bundle, ref, require, sha
+from contract import Bundle, ref, require
 from geometry import index_format, part_faces, submesh_faces
 from analysis.spine_bridge.writeback import patch_mesh
 from UnityPy.helpers.MeshHelper import MeshHandler
