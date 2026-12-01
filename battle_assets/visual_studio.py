@@ -1,7 +1,7 @@
 """FGO offline visual editing service. All writes stay in a separate project-specific output tree."""
 
 from __future__ import annotations
-import time, urllib.request, re, argparse, base64, copy, hashlib, io, json, math, mimetypes, os, secrets, shutil, sys, threading, uuid, webbrowser
+import time, urllib.request, re, argparse, base64, copy, hashlib, io, json, math, os, secrets, shutil, sys, threading, uuid, webbrowser
 from datetime import datetime
 from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,6 +41,17 @@ from studio_layers import (
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE / 'studio-v4'
+# The editor page's files by route, with fixed content types. mimetypes would read them from
+# the Windows registry, where .js can be text/plain; browsers refuse to run that as a module.
+JS = 'text/javascript; charset=utf-8'
+STATIC = {
+    '': ('index.html', 'text/html; charset=utf-8'),
+    'app.js': ('app.js', JS),
+    'render.js': ('render.js', JS),
+    'part_author.js': ('part_author.js', JS),
+    'library.js': ('library.js', JS),
+    'style.css': ('style.css', 'text/css; charset=utf-8'),
+}
 EX = ROOT / 'analysis/battle-asset-contract'
 KEYS = (
     'textures',
@@ -656,11 +667,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             route, i = self.route()
             app = self.server.app
-            if route in ('', 'app.js', 'render.js', 'part_author.js', 'library.js', 'style.css'):
-                p = ASSETS / (route or 'index.html')
-                return self.reply(
-                    p.read_bytes(), mimetypes.guess_type(str(p))[0] + '; charset=utf-8'
-                )
+            if route in STATIC:
+                name, typ = STATIC[route]
+                return self.reply((ASSETS / name).read_bytes(), typ)
             if route == 'ping':
                 return self.reply({'ok': True})
             if route == 'library-settings':
