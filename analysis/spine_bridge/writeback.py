@@ -14,7 +14,6 @@ from .common import (ROOT, FORMAT, PIXELS, require, sha, read_json, write_json, 
 from .animation import changes_for_clip, add_curve_deltas
 from .bundle import load_bundle
 
-sys.path.insert(0, str(ROOT/"analysis/unity-deps"))
 import UnityPy
 from PIL import Image
 from UnityPy.helpers.MeshHelper import MeshHandler

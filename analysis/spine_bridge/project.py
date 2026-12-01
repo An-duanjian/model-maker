@@ -15,8 +15,6 @@ from .common import (ROOT, FORMAT, PIXELS, require, sha, write_json, read_json,
 from .mesh import mesh_previews
 from .preview import projected_keys, hold_parking_transitions, editor_setup_projection
 
-sys.path.insert(0, str(ROOT / "analysis/unity-deps"))
-sys.path.insert(0, str(ROOT / "analysis/scripts"))
 import UnityPy
 
 
@@ -47,16 +45,10 @@ def export_project(destination, model=None, spine_version="4.3.23", fps=30, sour
     require(1 <= fps <= 120, "Invalid sampling fps")
     dest = Path(destination).resolve()
     require(not dest.exists(), "Project destination already exists")
-    if source is None:
-        model = str(model or "800190")
-        options = [ROOT/"FGOAssetToolBox/data/Bilibili/Download/Asset/Servants"/model,
-                   ROOT/"analysis/paladin-mash/decrypted"/("Servants__"+model+".bundle")]
-        source = next((p for p in options if p.is_file()), None)
-        require(source is not None, "Model not found locally; specify --source with a UnityFS bundle path")
-    else:
-        source_path = Path(source)
-        named_bundle = source_path.stem.lower() in {"model", "asset", "bundle", "character"}
-        model = str(model or (source_path.parent.name if named_bundle else source_path.stem))
+    require(source is not None, "Select a local actor bundle")
+    source_path = Path(source)
+    named_bundle = source_path.stem.lower() in {"model", "asset", "bundle", "character"}
+    model = str(model or (source_path.parent.name if named_bundle else source_path.stem))
     from .source import extract_source
     data = extract_source(source, root)
     raw, env, objects = data["raw"], data["env"], data["objects"]
@@ -283,6 +275,4 @@ def export_project(destination, model=None, spine_version="4.3.23", fps=30, sour
                "lockedAnimationChannels": sum(not c["editable"] for a in mapping["animations"].values() for c in a["channels"].values()),
                "editorImportVerified": False, "note": "3D weapon preview and animated depth sorting are approximations; original 3D data retained for writing."}
     write_json(dest/"export-report.json", summary)
-    from .workspace import write_helpers
-    write_helpers(dest, spine_version)
     return summary

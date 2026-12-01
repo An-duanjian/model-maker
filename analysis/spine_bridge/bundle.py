@@ -10,7 +10,6 @@ import struct
 import sys
 from .common import ROOT, require, BridgeError
 
-sys.path.insert(0, str(ROOT/"analysis/unity-deps"))
 import UnityPy
 from UnityPy.helpers.CompressionHelper import decompress_lz4, compress_lz4
 
