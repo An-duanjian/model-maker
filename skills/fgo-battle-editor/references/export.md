@@ -3,7 +3,7 @@
 ## 当前草稿 → 可回退候选包
 
 1. 先确认工程及形态。当前网页可能有未保存工作，不要拿磁盘上一份较旧的 `draft.json` 覆盖。`Ctrl+S` /「保存草稿」只保存当前工程。若报「草稿已有新版」，保留原标签的未存改动，另开当前工程比较，再决定合并；不盲目覆盖。大改前把已保存的草稿另存带版本号的备份。
-2. 「导出候选包」按**当前页面编辑状态**构建，不替你保存草稿。样例默认新增 `改模输出/可视化编辑/<工程指纹前16位>/studio-v4-surface/build-…/`；Toolbox 独立工程通常在 `改模输出/可视化编辑/Toolbox资源库/草稿/<区服>/` 下按工程指纹保存。当前草稿在同一 `studio-v4-surface/draft.json`，不要去旧的 `studio-v4` 找。结果弹窗给出准确路径。无修改无法导出；只编辑角色时不应期待生成宝具包。
+2. 「导出候选包」按**当前页面编辑状态**构建，不替你保存草稿。样例默认新增项目内的 `改模输出/可视化编辑/<工程指纹前16位>/studio-v4-surface/build-…/`；Toolbox 独立工程通常在 `改模输出/可视化编辑/Toolbox资源库/草稿/<区服>/` 下按工程指纹保存。当前草稿在同一 `studio-v4-surface/draft.json`，不要去旧的 `studio-v4` 找。结果弹窗给出准确路径。无修改无法导出；只编辑角色时不应期待生成宝具包。
 3. 看 `complete.json` 的实际输出而不猜目录。角色逻辑文件是 `Servants/<模型ID>`；宝具候选组可包含 `NoblePhantasm/<素材槽>`、`NoblePhantasm/Sequence/<序列槽>` 和有源包时的 `Servants/Camera/<镜头槽>`。有些组会连带写出字节不变的包，以校验报告的变化项决定使用哪些。按操作看 `removed-parts.validation.json`、`inherited-skins.validation.json`、`surface-marks.validation.json`、`hidden-textures.validation.json` 或宝具 `validation.json`；它们不一定同时存在。
 4. 先证实导出物能回读，再核对变化范围。PNG 自动附件：核对新增 Mesh 的顶点数、索引与 UV，以及角色挂骨；孔洞要确认没有跨孔的三角面。锁定件隐藏：核对报告里的目标渲染器、私有网格和隐藏面数，其他部件不应变透明。换肤：选中材质指向哪张纹理，能否解出预期像素，UV、挂骨和图层是否正确；骨骼：原帧时间/绑定保持、采样值在预期范围；全动作印记：每个目标 AnimationClip 有且仅有本印记的目标绑定，原 `wait` 和非目标对象不被意外修改；镜头：核对 Sequence 键或 Camera FSM 常量确实写在正确资源。离线校验不等于游戏播放通过。
 
@@ -15,10 +15,10 @@
 
 ## 配套离线工具：需要完整工程、OBJ 或整段移植时再用
 
-浏览器编辑不需要逐条跑 CLI。工作区下用 PowerShell 设置 `$tool = '.\改模工具\battle-assets.cmd'`，用 `& $tool -h` 或 `& $tool <子命令> -h` 查精确参数。以下按实际位置参数排列，方括号表示可选；输出用新路径。`战斗资源工作台.cmd` 在当前版本同样启动可视编辑器；独立的旧式表单是 `改模工具/battle_assets/gui.py`，不是一个新增浏览器页签。
+浏览器编辑不需要逐条跑 CLI。在项目文件夹下用 PowerShell 设置 `$tool = '.\battle-assets.cmd'`，用 `& $tool -h` 或 `& $tool <子命令> -h` 查精确参数。以下按实际位置参数排列，方括号表示可选；输出用新路径。`战斗资源工作台.cmd` 在当前版本同样启动可视编辑器；独立的旧式表单是 `battle_assets/gui.py`，不是一个新增浏览器页签。
 
 - `resolve catalog svtId seqId`：从本地索引辨认逻辑资源；`actor-audit actor output`：生成贴图、材质、网格和骨引用清单。先确定资源归属再改。
-- `model-export actor project [--root 根名]`：将角色包导成新工程；`model-build project edited output [--images 图片目录]`：从**对应工程**的已编辑 Spine JSON/PNG 写回。`editable/character.json` 不是 `.spine` 文件。若经过 Spine 外部编辑器再导出，先按 `analysis/spine_bridge/README.md` 登记该工程自己的未编辑基线。
+- `model-export actor project [--root 根名]`：将角色包导成新工程；`model-build project edited output [--images 图片目录]`：从**对应工程**的已编辑 Spine JSON/PNG 写回原版 Unity 包；Spine JSON 只是中间格式。`editable/character.json` 不是 `.spine` 文件。若经过 Spine 外部编辑器再导出，先按工作区的 `E:/fgo/analysis/spine_bridge/README.md` 登记该工程自己的未编辑基线；完整的 Spine Bridge 不在本项目内。
 - `mesh-export actor meshId output [--role actor或art]` / `mesh-build actor meshId obj output [--role actor或art]`：外部编辑 OBJ 并写回原顶点 XYZ。保持顶点、三角面顺序和绕序，以及坐标轴、尺度；不能重拓扑或改权重、UV，工具不重算法线。遵守用户要求保留的非平面原件。
 - `clip-import actor donor targetId donorId output [--role actor或art]`：导入兼容的完整 Unity AnimationClip，要求 Unity 版本、绑定及顺序、时间窗口、元数据兼容；保留目标引用，不是 FBX 重定向。如果同时改网格和整段动作，后一操作的输入须接前一候选，而不是各从原包覆盖。
 - `np-export art sequence project [--actor 角色包] [--camera 普通镜头包]`：从匹配素材与 Sequence 建宝具工程；`np-build project output [--edit 编辑清单] [--images 图片目录]`：按已支持字段写回，清单还可在同一组件内为兼容素材状态换片段。这里的 `--edit` 是宝具 `edit.json`，不是可视化 `draft.json`。
