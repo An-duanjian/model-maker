@@ -6,17 +6,25 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
-from contract import ROOT, Bundle, require, read_json, sha
+from contract import ROOT, Bundle, camera_slots, edit_camera_positions, require, read_json, sha
 from geometry import mesh_geometry, obj_build
-from battle_assets import np_build
+from battle_assets import emit, np_build
 from analysis.spine_bridge.animation import timeline_channel
-from analysis.spine_bridge.writeback import writeback
+from analysis.spine_bridge.writeback import verify_project, writeback
 from PIL import Image
+from UnityPy.helpers.MeshHelper import MeshHandler
 from studio_toolbox import Library
 from studio_planar import protect, usage, validate_skin, inherit_build
 from studio_masks import groups as mask_groups, build_masks
 from studio_marks import validate_marks, build_marks
-from studio_layers import rig, remove_parts, valid_prop, install_props, sequence_curves
+from studio_layers import (
+    rig,
+    remove_parts,
+    valid_prop,
+    install_props,
+    sequence_curves,
+    bake_cutin,
+)
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE / 'studio-v4'
@@ -34,10 +42,16 @@ KEYS = (
     'marks',
     'masked',
 )
+# Draft sections that change the actor bundle (textures do too when their key starts with 'm').
+ACTOR_KEYS = ('keys', 'vertices', 'props', 'hidden', 'skins', 'marks', 'masked')
 
 
 def jb(d):
     return json.dumps(d, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf8')
+
+
+def etag(data):
+    return '"' + sha(data) + '"'
 
 
 def num(v):
@@ -59,7 +73,33 @@ def getkeys(doc, clip, token):
     return ls, field, (1 if kind == 'scale' else 0)
 
 
+def moves_as_whole(storage, keys):
+    """True if a channel's keys can only be shifted together (constant or curved channels)."""
+    return storage == 'constant' or any(k.get('curve') is not None for k in keys)
+
+
+def mesh_view(o, attachments):
+    """Positions, 0-based triangles, UVs and the only texture (if just one) of an actor Mesh."""
+    verts, faces = mesh_geometry(o)
+    d = o.read()
+    h = MeshHandler(d)
+    h.process()
+    mid = str(o.path_id)
+    ats = [v for v in attachments.values() if v.get('meshID') == mid]
+    texids = list(dict.fromkeys('m' + str(v['textureID']) for v in ats if v.get('textureID')))
+    return {
+        'name': d.m_Name,
+        'positions': verts,
+        'triangles': [[i - 1 for i in f] for f in faces],
+        'uv': [[x, 1 - y] for x, y in h.m_UV0] if h.m_UV0 else [],
+        'texture': texids[0] if len(texids) == 1 else None,
+    }
+
+
 class Studio:
+    """A model project, and optionally its NP project, opened for editing. Drafts and builds
+    go to <output>/<first 16 hex digits of the input fingerprint>/studio-v4-surface."""
+
     def __init__(self, model, np, output):
         self.model, self.np = Path(model).resolve(), Path(np).resolve() if np else None
         self.mapping = read_json(self.model / 'mapping.json')
@@ -75,71 +115,18 @@ class Studio:
             if self.np
             else {'events': {}, 'cameraPositions': {}, 'artTextures': {}, 'duration': 0}
         )
-        self.textures = {}
-        self.mesh = {}
-        for i, t in self.mapping['textures'].items():
-            self.textures['m' + i] = (
-                self.model / 'editable/images' / (safe_name(t['image']) + '.png'),
-                t['width'],
-                t['height'],
-            )
-        for i, t in self.npd['artTextures'].items():
-            self.textures['n' + i] = (self.np / 'images' / safe_name(t['png']), *t['size'])
-        for o in self.actor.of('Mesh'):
-            verts, faces = mesh_geometry(o)
-            d = o.read()
-            from UnityPy.helpers.MeshHelper import MeshHandler
-
-            h = MeshHandler(d)
-            h.process()
-            uv = [[x, 1 - y] for x, y in h.m_UV0] if h.m_UV0 else []
-            mid = str(o.path_id)
-            ats = [v for v in self.mapping['attachments'].values() if v.get('meshID') == mid]
-            texids = list(
-                dict.fromkeys('m' + str(v['textureID']) for v in ats if v.get('textureID'))
-            )
-            self.mesh[mid] = {
-                'name': d.m_Name,
-                'positions': verts,
-                'triangles': [[i - 1 for i in f] for f in faces],
-                'uv': uv,
-                'texture': texids[0] if len(texids) == 1 else None,
-            }
+        self.textures = self._texture_files()
+        self.mesh = {
+            str(o.path_id): mesh_view(o, self.mapping['attachments']) for o in self.actor.of('Mesh')
+        }
         if self.np:
             supplied = read_json(self.np / 'sources.json').get('actor')
             require(
                 not supplied or supplied == self.man['sourceSha256'],
                 '宝具工程关联的角色包与模型工程不一致，请改选匹配工程或仅打开模型。',
             )
-        self.sig = hashlib.sha256()
-        for p in (
-            [
-                self.model / 'mapping.json',
-                self.model / 'editable/character.json',
-                self.model / 'source-manifest.json',
-            ]
-            + ([self.np / 'edit.json', self.np / 'sources.json'] if self.np else [])
-            + [t[0] for t in self.textures.values()]
-        ):
-            self.sig.update(bytes.fromhex(sha(p.read_bytes())))
-        self.fp = self.sig.hexdigest()
-        self.output = Path(output).resolve() / self.fp[:16]
-        require(
-            not any(
-                self.output.is_relative_to(p) for p in [self.model] + ([self.np] if self.np else [])
-            ),
-            'Output must be separate from input projects',
-        )
-        self.legacy = (
-            self.output / 'studio-v3/draft.json'
-            if (self.output / 'studio-v3/draft.json').exists()
-            else self.output / 'draft.json'
-        )
-        self.migration = ''
-        v4 = self.output / 'studio-v4/draft.json'
-        self.legacy = v4 if v4.is_file() else self.legacy
-        self.output = self.output / 'studio-v4-surface'
-        self.output.mkdir(parents=True, exist_ok=True)
+        self.fp = self._fingerprint()
+        self._open_output(Path(output).resolve() / self.fp[:16])
         self.lock = threading.Lock()
         self.busy = threading.Lock()
         self.pose_data = rig(self.doc, self.mapping, 'm')
@@ -151,68 +138,116 @@ class Studio:
         protect(self)
         self.mask_groups = mask_groups(self)
         if self.np:
-            digests = read_json(self.np / 'sources.json')
-            art_hash = None
-            if 'sequence' in digests:
-                seq = Bundle(self.np / 'source/sequence.bundle', 'sequence')
-                art_hash = sha((self.np / 'source/art.bundle').read_bytes())
-                require(
-                    sha(seq.raw) == digests['sequence'] and art_hash == digests['art'],
-                    'Sequence source hash mismatch',
-                )
-                self.sc = sequence_curves(seq)
-            if 'camera' in digests:
-                c = Bundle(self.np / 'source/camera.bundle', 'camera')
-                require(sha(c.raw) == digests['camera'], 'Camera hash mismatch')
-                mp = EX / 'group668/decrypted/Servants-Motion-668.bundle'
-                motion = None
-                if 'motion' in digests:
-                    motion = Bundle(self.np / 'source/motion.bundle', 'motion')
-                    require(sha(motion.raw) == digests['motion'], 'Motion source hash mismatch')
-                elif (
-                    digests['camera'].lower()
-                    == 'e91602cdf1cf04965dc7b0afbffec50b93a6bb5e0c709a8005f1342b4b342cdd'
-                    and mp.is_file()
-                    and sha(mp.read_bytes())
-                    == 'bf3aff804554f8ce56e4e113aa3c1e2bafc7151ac0e506887b4b20f2a4014b06'
-                ):
-                    motion = Bundle(mp, 'motion')
-                self.camera_usage = usage(c, motion)
-            # Keep the next line verbatim: portable-release/build_portable.py replaces it by exact text.
-            cut=EX/'np-cutin-205420-preview'  # fmt: skip
-            if (cut / 'source-manifest.json').is_file() and read_json(cut / 'source-manifest.json')[
-                'sourceSha256'
-            ] == art_hash:
-                from analysis.spine_bridge.writeback import verify_project
-
-                _, _, m, doc = verify_project(cut)
-                self.cutin = {
-                    'target': '/AllEffects/' + m['sourceRoot']['path'],
-                    'pose': rig(doc, m, 'n'),
-                    'clips': {k: v.get('bones', {}) for k, v in doc['animations'].items()},
-                }
-                from studio_layers import bake_cutin
-
-                self.cutin['spatial'] = bake_cutin(
-                    cut,
-                    m,
-                    {
-                        e['fields']['AnimationName']
-                        for e in self.npd['events'].values()
-                        if e['target'] == self.cutin['target']
-                        and e['fields'].get('AnimationName') in m['animations']
-                    },
-                )
+            self._read_np_sources()
         self.clip_loops = {
             k: bool(self.actor.obj[int(v['pathID'])].read_typetree()['m_MuscleClip']['m_LoopTime'])
             for k, v in self.mapping['animations'].items()
         }
-        self.initial = self.empty()
+        self.initial = self._starting_draft()
+
+    def _texture_files(self):
+        """(PNG path, width, height) by key: 'm<id>' for model images, 'n<id>' for NP art."""
+        out = {}
+        for i, t in self.mapping['textures'].items():
+            out['m' + i] = (
+                self.model / 'editable/images' / (safe_name(t['image']) + '.png'),
+                t['width'],
+                t['height'],
+            )
+        for i, t in self.npd['artTextures'].items():
+            out['n' + i] = (self.np / 'images' / safe_name(t['png']), *t['size'])
+        return out
+
+    def _fingerprint(self):
+        """SHA-256 over the hashes of every input file. Drafts carry it as their 'project'."""
+        files = [
+            self.model / 'mapping.json',
+            self.model / 'editable/character.json',
+            self.model / 'source-manifest.json',
+        ]
+        if self.np:
+            files += [self.np / 'edit.json', self.np / 'sources.json']
+        sig = hashlib.sha256()
+        for p in files + [t[0] for t in self.textures.values()]:
+            sig.update(bytes.fromhex(sha(p.read_bytes())))
+        return sig.hexdigest()
+
+    def _open_output(self, base):
+        require(
+            not any(base.is_relative_to(p) for p in [self.model] + ([self.np] if self.np else [])),
+            'Output must be separate from input projects',
+        )
+        # The newest draft left by an older editor version; see _starting_draft().
+        v4, v3 = base / 'studio-v4/draft.json', base / 'studio-v3/draft.json'
+        self.legacy = v4 if v4.is_file() else v3 if v3.exists() else base / 'draft.json'
+        self.migration = ''
+        self.output = base / 'studio-v4-surface'
+        self.output.mkdir(parents=True, exist_ok=True)
+
+    def _read_np_sources(self):
+        """Linked camera curves, camera state usage and the cut-in preview, from the NP sources."""
+        digests = read_json(self.np / 'sources.json')
+        art_hash = None
+        if 'sequence' in digests:
+            seq = Bundle(self.np / 'source/sequence.bundle', 'sequence')
+            art_hash = sha((self.np / 'source/art.bundle').read_bytes())
+            require(
+                sha(seq.raw) == digests['sequence'] and art_hash == digests['art'],
+                'Sequence source hash mismatch',
+            )
+            self.sc = sequence_curves(seq)
+        if 'camera' in digests:
+            c = Bundle(self.np / 'source/camera.bundle', 'camera')
+            require(sha(c.raw) == digests['camera'], 'Camera hash mismatch')
+            self.camera_usage = usage(c, self._camera_motion(digests))
+        # Keep the next line verbatim: portable-release/build_portable.py replaces it by exact text.
+        cut=EX/'np-cutin-205420-preview'  # fmt: skip
+        manifest = cut / 'source-manifest.json'
+        if manifest.is_file() and read_json(manifest)['sourceSha256'] == art_hash:
+            self.cutin = self._cutin(cut)
+
+    def _camera_motion(self, digests):
+        """The motion bundle whose FSM sends the camera its events: the NP project's own, or
+        the known group-668 motion for the one camera bundle it belongs to."""
+        if 'motion' in digests:
+            motion = Bundle(self.np / 'source/motion.bundle', 'motion')
+            require(sha(motion.raw) == digests['motion'], 'Motion source hash mismatch')
+            return motion
+        mp = EX / 'group668/decrypted/Servants-Motion-668.bundle'
+        if (
+            digests['camera'].lower()
+            == 'e91602cdf1cf04965dc7b0afbffec50b93a6bb5e0c709a8005f1342b4b342cdd'
+            and mp.is_file()
+            and sha(mp.read_bytes())
+            == 'bf3aff804554f8ce56e4e113aa3c1e2bafc7151ac0e506887b4b20f2a4014b06'
+        ):
+            return Bundle(mp, 'motion')
+        return None
+
+    def _cutin(self, cut):
+        """Pose, clips and baked placement of the cut-in project shown inside the NP preview."""
+        _, _, m, doc = verify_project(cut)
+        target = '/AllEffects/' + m['sourceRoot']['path']
+        played = {
+            e['fields']['AnimationName']
+            for e in self.npd['events'].values()
+            if e['target'] == target and e['fields'].get('AnimationName') in m['animations']
+        }
+        return {
+            'target': target,
+            'pose': rig(doc, m, 'n'),
+            'clips': {k: v.get('bones', {}) for k, v in doc['animations'].items()},
+            'spatial': bake_cutin(cut, m, played),
+        }
+
+    def _starting_draft(self):
+        """The draft shown until this version saves its own: an older version's draft if it
+        still passes validation, else an empty one, with the reason kept in self.migration."""
         if self.legacy.is_file() and not (self.output / 'draft.json').is_file():
             try:
                 legacy = self.empty() | read_json(self.legacy)
                 self.validate(legacy)
-                self.initial = legacy
+                return legacy
             except (ValueError, KeyError, TypeError) as e:
                 self.migration = (
                     '旧草稿不符合新锁定规则，本次从原版打开。旧文件未改动：'
@@ -220,6 +255,7 @@ class Studio:
                     + ' · '
                     + str(e)
                 )
+        return self.empty()
 
     def empty(self):
         return {'project': self.fp, **{k: {} for k in KEYS}}
@@ -284,8 +320,7 @@ class Studio:
             if ls:
                 out[tok] = {
                     'storage': c['storage'],
-                    'whole': c['storage'] == 'constant'
-                    or any(k.get('curve') is not None for k in ls),
+                    'whole': moves_as_whole(c['storage'], ls),
                     'times': [k.get('time', 0) for k in ls],
                     'values': [k.get(f, default) for k in ls],
                 }
@@ -296,6 +331,8 @@ class Studio:
         }
 
     def validate(self, d):
+        """Raise unless d is a complete draft for this project that only makes allowed edits.
+        The checks run in a fixed order and the first failure is the message the user sees."""
         if isinstance(d, dict) and 'masked' not in d:
             d = {'masked': {}, **d}
         require(
@@ -303,6 +340,19 @@ class Studio:
             'Wrong project fingerprint',
         )
         require(all(type(d[k]) == dict for k in KEYS), 'Invalid draft')
+        self._check_parts(d)
+        validate_marks(self, d)
+        for k, p in d['props'].items():
+            valid_prop(k, p, self.bone_names)
+        self._check_camera_keys(d['cameraKeys'])
+        self._check_textures(d['textures'])
+        self._check_vertices(d['vertices'])
+        self._check_keys(d['keys'])
+        self._check_events(d['events'])
+        self._check_cameras(d['cameras'])
+
+    def _check_parts(self, d):
+        """Item limits, and the locks that keep non-planar parts and their atlases read-only."""
         require(
             all(i in self.by_part and b is True for i, b in d['hidden'].items()),
             'Unknown hidden part',
@@ -333,10 +383,9 @@ class Studio:
             all(k in self.mask_groups and v is True for k, v in d['masked'].items()),
             '未知的锁定部件贴图',
         )
-        validate_marks(self, d)
-        for k, p in d['props'].items():
-            valid_prop(k, p, self.bone_names)
-        for ci, ed in d['cameraKeys'].items():
+
+    def _check_camera_keys(self, camera_keys):
+        for ci, ed in camera_keys.items():
             row = self.sc[ci]
             require(row['editable'] and isinstance(ed, dict), 'Not an editable camera curve')
             for n, v in ed.items():
@@ -349,13 +398,17 @@ class Studio:
                     and (row['prop'] != 'fieldOfView' or 1 <= v <= 179),
                     'Invalid linked camera key',
                 )
-        for i, b in d['textures'].items():
+
+    def _check_textures(self, textures):
+        for i, b in textures.items():
             require(i in self.textures and isinstance(b, str), 'Unknown texture')
             raw = base64.b64decode(b, validate=True)
             with Image.open(io.BytesIO(raw)) as im:
                 require(im.format == 'PNG' and im.size == self.textures[i][1:], 'PNG size mismatch')
                 im.verify()
-        for i, ed in d['vertices'].items():
+
+    def _check_vertices(self, vertices):
+        for i, ed in vertices.items():
             v = self.mesh[i]['positions']
             require(type(ed) == dict, 'Invalid mesh edit')
             for n, xyz in ed.items():
@@ -368,7 +421,9 @@ class Studio:
                     and all(num(q) for q in xyz),
                     'Invalid vertex',
                 )
-        for clip, channels in d['keys'].items():
+
+    def _check_keys(self, keys):
+        for clip, channels in keys.items():
             for tok, ed in channels.items():
                 ch = self.mapping['animations'][clip]['channels'][tok]
                 ls, f, default = getkeys(self.doc, clip, tok)
@@ -380,13 +435,15 @@ class Studio:
                     ),
                     'Invalid bone key',
                 )
-                if ch['storage'] == 'constant' or any(k.get('curve') is not None for k in ls):
+                if moves_as_whole(ch['storage'], ls):
                     dx = [
                         ed.get(str(i), k.get(f, default)) - k.get(f, default)
                         for i, k in enumerate(ls)
                     ]
                     require(max(dx) - min(dx) < 1e-4, 'This channel requires a constant offset')
-        for i, fields in d['events'].items():
+
+    def _check_events(self, events):
+        for i, fields in events.items():
             orig = self.npd['events'][i]['fields']
             require(fields.keys() <= orig.keys(), 'Unknown event field')
             for k, v in fields.items():
@@ -399,7 +456,9 @@ class Studio:
             require(0 <= f['firetime'] <= self.npd['duration'], 'Event outside sequence')
             if 'nearClipPlane' in f:
                 require(0 < f['nearClipPlane'] < f['farClipPlane'], 'Invalid camera clipping')
-        for i, v in d['cameras'].items():
+
+    def _check_cameras(self, cameras):
+        for i, v in cameras.items():
             require(
                 i in self.npd['cameraPositions']
                 and isinstance(v, list)
@@ -425,130 +484,114 @@ class Studio:
         )
         work = dest / 'inputs'
         work.mkdir(parents=True)
-        result = {}
+        files = {}
         tex = d['textures']
-        actorImages = any(i[0] == 'm' for i in tex)
-        npImages = any(i[0] == 'n' for i in tex)
-
-        def imgs(prefix, folder):
-            folder.mkdir()
-            for i, (p, _, __) in self.textures.items():
-                if i.startswith(prefix):
-                    if i in tex:
-                        (folder / p.name).write_bytes(base64.b64decode(tex[i]))
-                    else:
-                        shutil.copyfile(p, folder / p.name)
-
-        if actorImages or any(
-            d[k] for k in ('keys', 'vertices', 'props', 'hidden', 'skins', 'marks', 'masked')
-        ):
-            final = dest / 'Servants' / self.id
-            final.parent.mkdir()
-            output_actor = final
-            export_actor = work / 'before-mask.bundle' if d['masked'] else final
-            final = export_actor
-            result_actor = work / 'before-marks.bundle' if d['marks'] else final
-            final = result_actor
-            final = work / 'before-inherit.bundle' if d['skins'] else final
-            src = self.actor.path
-            if actorImages or d['keys'] or d['props']:
-                doc = copy.deepcopy(self.doc)
-                for clip, channels in d['keys'].items():
-                    for tok, changes in channels.items():
-                        keys, f, _ = getkeys(doc, clip, tok)
-                        for n, v in changes.items():
-                            keys[int(n)][f] = v
-                f = work / 'actor.json'
-                im = work / 'actor-images'
-                imgs('m', im)
-                registry = install_props(doc, d['props'], im)
-                f.write_bytes(jb(doc))
-                o = work / 'actor-stage.bundle' if d['vertices'] or d['hidden'] else final
-                writeback(self.model, f, o, im, extra_props=registry)
-                src = o
-            for pos, (mid, changes) in enumerate(d['vertices'].items()):
-                mesh = self.mesh[mid]
-                fp = work / f'{mid}.obj'
-                with fp.open('w', encoding='ascii') as st:
-                    for n, v in enumerate(mesh['positions']):
-                        st.write(
-                            'v ' + ' '.join(format(u, '.9g') for u in changes.get(str(n), v)) + '\n'
-                        )
-                    for a, b, c in mesh['triangles']:
-                        st.write(f'f {a+1} {b+1} {c+1}\n')
-                o = (
-                    final
-                    if not d['hidden'] and pos + 1 == len(d['vertices'])
-                    else work / f'mesh-{pos}.bundle'
-                )
-                obj_build(src, 'actor', mid, fp, o)
-                src = o
-            if d['hidden']:
-                (dest / 'removed-parts.validation.json').write_bytes(
-                    jb(remove_parts(src, final, [self.by_part[k] for k in d['hidden']]))
-                )
-            if d['skins']:
-                (dest / 'inherited-skins.validation.json').write_bytes(
-                    jb(
-                        inherit_build(
-                            self, final if final.is_file() else src, result_actor, d['skins']
-                        )
-                    )
-                )
-            if d['marks']:
-                (dest / 'surface-marks.validation.json').write_bytes(
-                    jb(
-                        build_marks(
-                            self,
-                            result_actor if result_actor.is_file() else src,
-                            export_actor,
-                            d['marks'],
-                        )
-                    )
-                )
-            if d['masked']:
-                (dest / 'hidden-textures.validation.json').write_bytes(
-                    jb(
-                        build_masks(
-                            self,
-                            export_actor if export_actor.is_file() else src,
-                            output_actor,
-                            d['masked'],
-                        )
-                    )
-                )
-            result['actor'] = str(output_actor)
-        if npImages or d['events'] or d['cameras'] or d['cameraKeys']:
-            npdoc = copy.deepcopy(self.npd)
-            for i, fields in d['events'].items():
-                npdoc['events'][i]['fields'].update(fields)
-            for i, v in d['cameras'].items():
-                npdoc['cameraPositions'][i]['xyz'] = v
-            f = work / 'sequence.json'
-            f.write_bytes(jb(npdoc))
-            if self.npd.get('format') == 'camera-only/1':
-                from contract import camera_slots, edit_camera_positions
-                from battle_assets import emit
-
-                c = Bundle(self.np / 'source/camera.bundle', 'camera')
-                changed = edit_camera_positions(c, camera_slots(c), npdoc['cameraPositions'])
-                raw, validation = c.encode()
-                result['np'] = emit(
-                    dest / 'np',
-                    {'Servants/Camera/' + c.id: raw},
-                    {
-                        'changes': changed,
-                        'validation': validation,
-                        'runtimePlaybackVerified': False,
-                    },
-                )
-            else:
-                im = work / 'np-images'
-                imgs('n', im)
-                result['np'] = np_build(self.np, dest / 'np', f, im, camera_keys=d['cameraKeys'])
-        result = {'output': str(dest), 'files': result, 'runtimePlaybackVerified': False}
+        if any(i[0] == 'm' for i in tex) or any(d[k] for k in ACTOR_KEYS):
+            files['actor'] = str(self._build_actor(d, dest, work))
+        if any(i[0] == 'n' for i in tex) or d['events'] or d['cameras'] or d['cameraKeys']:
+            files['np'] = self._build_np(d, dest, work)
+        result = {'output': str(dest), 'files': files, 'runtimePlaybackVerified': False}
         (dest / 'complete.json').write_bytes(jb(result))
         return result
+
+    def _copy_images(self, prefix, folder, replaced):
+        """Put every image whose key starts with prefix into folder, as the draft's PNG where
+        the draft replaces it and as the original file otherwise."""
+        folder.mkdir()
+        for i, (p, _, __) in self.textures.items():
+            if i.startswith(prefix):
+                if i in replaced:
+                    (folder / p.name).write_bytes(base64.b64decode(replaced[i]))
+                else:
+                    shutil.copyfile(p, folder / p.name)
+        return folder
+
+    def _build_actor(self, d, dest, work):
+        """Write the edited actor bundle to dest/Servants/<id> and return that path.
+
+        The stages run in a fixed order and each reads the bundle the previous one wrote.
+        The last stage that runs writes the final file; an earlier one writes into work,
+        under the name of the stage that reads it next."""
+        final = dest / 'Servants' / self.id
+        final.parent.mkdir()
+        before_mask = work / 'before-mask.bundle' if d['masked'] else final
+        before_marks = work / 'before-marks.bundle' if d['marks'] else before_mask
+        before_skins = work / 'before-inherit.bundle' if d['skins'] else before_marks
+        src = self._rewrite_actor(d, dest, work, before_skins)
+        if d['skins']:
+            report = inherit_build(self, src, before_marks, d['skins'])
+            (dest / 'inherited-skins.validation.json').write_bytes(jb(report))
+            src = before_marks
+        if d['marks']:
+            report = build_marks(self, src, before_mask, d['marks'])
+            (dest / 'surface-marks.validation.json').write_bytes(jb(report))
+            src = before_mask
+        if d['masked']:
+            report = build_masks(self, src, final, d['masked'])
+            (dest / 'hidden-textures.validation.json').write_bytes(jb(report))
+        return final
+
+    def _rewrite_actor(self, d, dest, work, target):
+        """The stages that rewrite existing objects: images, bone keys and props (one Spine
+        writeback), then vertex edits, then removed parts. The last of them writes target.
+        Returns the bundle the next stage reads: target, or the source if none ran."""
+        src = self.actor.path
+        if any(i[0] == 'm' for i in d['textures']) or d['keys'] or d['props']:
+            doc = copy.deepcopy(self.doc)
+            for clip, channels in d['keys'].items():
+                for tok, changes in channels.items():
+                    keys, f, _ = getkeys(doc, clip, tok)
+                    for n, v in changes.items():
+                        keys[int(n)][f] = v
+            f = work / 'actor.json'
+            im = self._copy_images('m', work / 'actor-images', d['textures'])
+            registry = install_props(doc, d['props'], im)
+            f.write_bytes(jb(doc))
+            o = work / 'actor-stage.bundle' if d['vertices'] or d['hidden'] else target
+            writeback(self.model, f, o, im, extra_props=registry)
+            src = o
+        for pos, (mid, changes) in enumerate(d['vertices'].items()):
+            obj = self._write_obj(mid, changes, work / f'{mid}.obj')
+            last = not d['hidden'] and pos + 1 == len(d['vertices'])
+            o = target if last else work / f'mesh-{pos}.bundle'
+            obj_build(src, 'actor', mid, obj, o)
+            src = o
+        if d['hidden']:
+            report = remove_parts(src, target, [self.by_part[k] for k in d['hidden']])
+            (dest / 'removed-parts.validation.json').write_bytes(jb(report))
+            src = target
+        return src
+
+    def _write_obj(self, mid, changes, path):
+        """Mesh mid as an OBJ file with the draft's vertex positions, as obj_build expects."""
+        mesh = self.mesh[mid]
+        with path.open('w', encoding='ascii') as st:
+            for n, v in enumerate(mesh['positions']):
+                st.write('v ' + ' '.join(format(u, '.9g') for u in changes.get(str(n), v)) + '\n')
+            for a, b, c in mesh['triangles']:
+                st.write(f'f {a+1} {b+1} {c+1}\n')
+        return path
+
+    def _build_np(self, d, dest, work):
+        """Write the edited NP bundles to dest/np and return their report."""
+        npdoc = copy.deepcopy(self.npd)
+        for i, fields in d['events'].items():
+            npdoc['events'][i]['fields'].update(fields)
+        for i, v in d['cameras'].items():
+            npdoc['cameraPositions'][i]['xyz'] = v
+        f = work / 'sequence.json'
+        f.write_bytes(jb(npdoc))
+        if self.npd.get('format') == 'camera-only/1':
+            c = Bundle(self.np / 'source/camera.bundle', 'camera')
+            changed = edit_camera_positions(c, camera_slots(c), npdoc['cameraPositions'])
+            raw, validation = c.encode()
+            return emit(
+                dest / 'np',
+                {'Servants/Camera/' + c.id: raw},
+                {'changes': changed, 'validation': validation, 'runtimePlaybackVerified': False},
+            )
+        im = self._copy_images('n', work / 'np-images', d['textures'])
+        return np_build(self.np, dest / 'np', f, im, camera_keys=d['cameraKeys'])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -609,7 +652,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if route == 'draft':
                 raw = jb(app.draft())
-                return self.reply(raw, etag=chr(34) + sha(raw) + chr(34))
+                return self.reply(raw, etag=etag(raw))
             if route == 'mesh':
                 return self.reply(app.mesh[i])
             if route == 'clip':
@@ -662,7 +705,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if route == 'save':
                     current = app.draft()
-                    expect = chr(34) + sha(jb(current)) + chr(34)
+                    expect = etag(jb(current))
                     provided = self.headers.get('If-Match')
                     needs_tag = any(v.get('effect') == 'opacity' for v in current['marks'].values())
                     if (provided or needs_tag) and provided != expect:
@@ -671,7 +714,7 @@ class Handler(BaseHTTPRequestHandler):
                             status=409,
                         )
                     r = {'path': app.save(d)}
-                    tag = chr(34) + sha(jb(app.draft())) + chr(34)
+                    tag = etag(jb(app.draft()))
                 else:
                     r = app.build(d)
             finally:
@@ -679,6 +722,39 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(r, etag=tag)
         except Exception as e:
             self.reply({'error': str(e)}, status=400)
+
+
+def seed_actor_draft(app, seed):
+    """Start app's draft from the actor edits in another project's draft file."""
+    old = read_json(Path(seed))
+    new = app.empty()
+    for k in ACTOR_KEYS:
+        new[k] = old.get(k, {})
+    new['textures'] = {k: v for k, v in old.get('textures', {}).items() if k.startswith('m')}
+    app.validate(new)
+    if any(new[k] for k in KEYS):
+        try:
+            with (app.output / 'draft.json').open('xb') as target:
+                target.write(jb(new))
+        except FileExistsError:
+            pass
+
+
+def show_running_editor(record, fp):
+    """Open the editor session in `record` in the browser if it still serves project fp.
+    Returns True if it did."""
+    old = record.read_text('utf8').strip()
+    if re.fullmatch(r'http://127\.0\.0\.1:\d{1,5}/[A-Za-z0-9_-]{24}/', old):
+        try:
+            with urllib.request.urlopen(old + 'info', timeout=1) as r:
+                meta = json.load(r)
+                match = meta.get('project') == fp and meta.get('partAuthoring')
+            if match:
+                webbrowser.open(old + '#parts')
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
 
 
 def serve(
@@ -695,30 +771,9 @@ def serve(
     app = Studio(model, np, output)
     record = app.output / 'editor-session.txt'
     if seed and not (app.output / 'draft.json').exists():
-        old = read_json(Path(seed))
-        new = app.empty()
-        for k in ('vertices', 'keys', 'hidden', 'props', 'skins', 'marks', 'masked'):
-            new[k] = old.get(k, {})
-        new['textures'] = {k: v for k, v in old.get('textures', {}).items() if k.startswith('m')}
-        app.validate(new)
-        if any(new[k] for k in KEYS):
-            try:
-                with (app.output / 'draft.json').open('xb') as target:
-                    target.write(jb(new))
-            except FileExistsError:
-                pass
-    if open_browser and record.is_file():
-        old = record.read_text('utf8').strip()
-        if re.fullmatch(r'http://127\.0\.0\.1:\d{1,5}/[A-Za-z0-9_-]{24}/', old):
-            try:
-                with urllib.request.urlopen(old + 'info', timeout=1) as r:
-                    meta = json.load(r)
-                    match = meta.get('project') == app.fp and meta.get('partAuthoring')
-                if match:
-                    webbrowser.open(old + '#parts')
-                    return
-            except (OSError, ValueError):
-                pass
+        seed_actor_draft(app, seed)
+    if open_browser and record.is_file() and show_running_editor(record, app.fp):
+        return
     port = 0
     token = secrets.token_urlsafe(18)
     if resume:
