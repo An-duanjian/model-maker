@@ -742,11 +742,9 @@ class Handler(BaseHTTPRequestHandler):
             tag = None
             try:
                 if route == 'save':
-                    current = app.draft()
-                    expect = etag(jb(current))
-                    provided = self.headers.get('If-Match')
-                    needs_tag = any(v.get('effect') == 'opacity' for v in current['marks'].values())
-                    if (provided or needs_tag) and provided != expect:
+                    # Overwrite only the draft this page loaded or last saved: two pages on
+                    # the same project would otherwise silently undo each other's edits.
+                    if self.headers.get('If-Match') != etag(jb(app.draft())):
                         return self.reply(
                             {'error': '草稿已有新版，当前页未覆盖它。请另开编辑器查看最新版。'},
                             status=409,
