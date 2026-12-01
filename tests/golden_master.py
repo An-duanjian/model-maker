@@ -574,6 +574,155 @@ def check_extra_models(results: dict, out: Path) -> None:
             results[f'extra.{label}.build.{name}'] = build_case(st, d)
 
 
+def key_list_drafts(st, clip: str) -> tuple[dict, dict]:
+    """Key edits of clip that replace whole key lists (insert, delete and move keys), as
+    valid and invalid {'keys': ...} sections, built from st's own data. The valid cases
+    edit different bones, so they can also go into one draft."""
+    info = st.clip(clip)
+    rate, chans = info['sampleRate'], info['channels']
+    tracks = info['tracks']
+    used = set()
+
+    def pick(storage, kind, test=lambda ts: True, combined=False):
+        """The channel that moves most among those that pass, so that edits show."""
+        tok = min((t for t in chans
+                   if chans[t]['storage'] == storage and not chans[t]['whole']
+                   and t.split('/')[1] == kind and t.split('/')[2] in ('value', 'x')
+                   and t.split('/')[0] not in used
+                   and (not combined or kind in tracks[t.split('/')[0]])
+                   and test(chans[t]['times'])),
+                  key=lambda t: (min(chans[t]['values']) - max(chans[t]['values']), t))
+        used.add(tok.split('/')[0])
+        return tok
+
+    def pairs(tok):
+        return [[t, v] for t, v in zip(chans[tok]['times'], chans[tok]['values'])]
+
+    def wide(ts):
+        """Index of the first two neighbouring keys at least 2 frames apart, or None."""
+        return next((i for i in range(len(ts) - 1) if (ts[i + 1] - ts[i]) * rate >= 2), None)
+
+    def inserted(tok, lift):
+        """tok's keys with one more key at the middle frame of the first wide gap."""
+        p = pairs(tok)
+        i = wide(chans[tok]['times'])
+        (a, va), (b, vb) = p[i], p[i + 1]
+        t = round((a + b) / 2 * rate) / rate
+        return p[:i + 1] + [[t, va + (vb - va) * (t - a) / (b - a) + lift]] + p[i + 1:]
+
+    def thinned(tok):
+        """tok's first, middle and last keys: key 1 and others deleted."""
+        p = pairs(tok)
+        return [p[0], p[len(p) // 2], p[-1]]
+
+    def movable(ts):
+        return next((i for i in range(1, len(ts) - 1)
+                     if (ts[i] - ts[i - 1]) * rate >= 2 and (ts[i + 1] - ts[i]) * rate >= 3), None)
+
+    one = pick('streamed', 'rotate', lambda ts: len(ts) == 2)
+    many = pick('streamed', 'rotate', lambda ts: len(ts) >= 5)
+    moved = pick('streamed', 'rotate', lambda ts: movable(ts) is not None)
+    dense = pick('dense', 'rotate', lambda ts: wide(ts) is not None)
+    shift = pick('streamed', 'translate', lambda ts: wide(ts) is not None, combined=True)
+    mixed = pick('streamed', 'translate', lambda ts: len(ts) >= 5, combined=True)
+    whole = next(t for t in sorted(chans) if chans[t]['whole'])
+
+    m = pairs(moved)
+    i = movable(chans[moved]['times'])
+    m[i] = [(round(m[i][0] * rate) + 1) / rate, m[i][1] + 5]  # one frame later, and higher
+    y = mixed.replace('/x', '/y')
+    valid = {
+        'insert_streamed': {one: inserted(one, 25)},
+        'delete_streamed': {many: thinned(many)},
+        'move_streamed': {moved: m},
+        'insert_dense': {dense: inserted(dense, 10)},
+        'combined_x_only': {shift: inserted(shift, 15)},
+        'combined_x_list_y_numbered': {mixed: thinned(mixed),
+                                       y: {'1': chans[y]['values'][1] + 4}},
+    }
+    ins = inserted(one, 25)
+    (a, va), (t, v), (b, vb) = ins
+    locked = next(tok for tok in sorted(st.mapping['animations'][clip]['channels'])
+                  if tok.split('/')[0] in st.locked_bones)
+    invalid = {
+        'off_frame': {one: [[a, va], [t + 0.5 / rate, v], [b, vb]]},
+        'first_moved': {one: [[a + 1 / rate, va], [t, v], [b, vb]]},
+        'last_moved': {one: [[a, va], [t, v], [(round(b * rate) - 1) / rate, vb]]},
+        'unordered': {one: [[a, va], [t + 1 / rate, v], [t, v], [b, vb]]},
+        'duplicate_frame': {one: [[a, va], [t, v], [t, v], [b, vb]]},
+        'bad_value': {one: [[a, va], [t, str(v)], [b, vb]]},
+        'bad_pair': {one: [[a, va], [t, v, 0], [b, vb]]},
+        'single_key': {one: [[a, va]]},
+        'whole_channel': {whole: [[time, value + 1] for time, value in pairs(whole)]},
+        'locked_bone': {locked: [[0, 0], [info['duration'], 0]]},
+    }
+    return ({k: {'keys': {clip: e}} for k, e in valid.items()},
+            {k: {'keys': {clip: e}} for k, e in invalid.items()})
+
+
+def check_key_lists(results: dict, code: Path, out: Path) -> None:
+    """Drafts that insert, delete and move bone keys. All valid cases go into one build,
+    which model-export then exports again: the edited channels must follow the draft's
+    keys, and every other channel must come out as in an export of the original bundle."""
+    from visual_studio import Studio, getkeys
+    from analysis.spine_bridge.common import sample_times, timeline_value  # path set by contract
+    clip = 'wait'
+    work = out / 'key-lists'
+    st = Studio(MODEL, None, work / 'studio')
+    valid, invalid = key_list_drafts(st, clip)
+    for group in (valid, invalid):
+        for name, sections in group.items():
+            d = dict(copy.deepcopy(st.empty()), **sections)
+            results['keylists.validate.' + name] = attempt(lambda: st.validate(d))
+    edits = {tok: e for v in valid.values() for tok, e in v['keys'][clip].items()}
+    d = dict(copy.deepcopy(st.empty()), keys={clip: edits})
+    results['keylists.draft'] = digest(edits)
+    results['keylists.build'] = build_case(st, d)
+    results['keylists.save'] = attempt(lambda: st.save(copy.deepcopy(d)))
+    results['keylists.reopen'] = Studio(MODEL, None, work / 'studio').draft() == d
+    bundle = next(st.output.glob('build-*/Servants/*'))
+    source_export = out / 'cli-process/model-project'
+    if not source_export.exists():
+        run_python(code / 'battle_assets.py', 'model-export', MODEL / 'source/model.bundle',
+                   source_export, cwd=work)
+    r = run_python(code / 'battle_assets.py', 'model-export', bundle, work / 'export', cwd=work)
+    before = json.loads((source_export / 'editable/character.json').read_text('utf8'))
+    after = json.loads((work / 'export/editable/character.json').read_text('utf8'))
+
+    def expected(tok):
+        ed = edits.get(tok)
+        if isinstance(ed, list):
+            return [{'time': t, 'value': v} for t, v in ed], 'value', 0
+        ls, f, default = getkeys(st.doc, clip, tok)
+        if isinstance(ed, dict):
+            ls = [dict(k, **{f: ed[str(i)]}) if str(i) in ed else k for i, k in enumerate(ls)]
+        return ls, f, default
+
+    def error(a, b, times):
+        return max(abs(timeline_value(a[0], t, a[1], a[2]) - timeline_value(b[0], t, b[1], b[2]))
+                   for t in times)
+
+    times = sample_times(st.mapping['animations'][clip]['duration'], st.mapping['samplingFps'])
+    bones = {tok.split('/')[0] for tok in edits}
+    report = {'export': r['code'], 'edited': {}, 'neighbours': {}, 'changed_elsewhere': []}
+    for tok in sorted(st.mapping['animations'][clip]['channels']):
+        if tok.split('/')[0] in bones:
+            e = round(error(getkeys(after, clip, tok), expected(tok), times), 4)
+            if tok in edits:  # and how far the edit moved the curve, to show it is not empty
+                report['edited'][tok] = [e, round(error(expected(tok), getkeys(st.doc, clip, tok), times), 4)]
+            else:
+                report['neighbours'][tok] = e
+    for name, a in before['animations'].items():
+        for b, ts in a['bones'].items():
+            for kind, keys in ts.items():
+                if not (name == clip and b in bones) and after['animations'][name]['bones'][b][kind] != keys:
+                    report['changed_elsewhere'].append(f'{name}/{b}/{kind}')
+    report['ok'] = (r['code'] == 0 and not report['changed_elsewhere']
+                    and all(e < 1e-3 and size > 0.01 for e, size in report['edited'].values())
+                    and all(e < 1e-3 for e in report['neighbours'].values()))
+    results['keylists.export_again'] = report
+
+
 class Server:
     """visual_studio.py in a child process, as the launchers start it."""
 
@@ -708,6 +857,7 @@ def record(code: Path, out: Path, drafts_dir: Path | None) -> int:
         ('studio_variants', lambda: check_studio_variants(results, out, valid, invalid)),
         ('library', lambda: check_library(results, out)),
         ('extra_models', lambda: check_extra_models(results, out)),
+        ('key_lists', lambda: check_key_lists(results, code, out)),
         ('http', lambda: check_http(results, code, out, valid, invalid)),
     ]
     failures = 0

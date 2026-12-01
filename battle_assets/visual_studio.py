@@ -1,7 +1,7 @@
 """FGO offline visual editing service. All writes stay in a separate project-specific output tree."""
 
 from __future__ import annotations
-import time, urllib.request, re, argparse, base64, copy, hashlib, io, json, math, os, secrets, shutil, sys, threading, uuid, webbrowser
+import time, urllib.request, re, argparse, base64, bisect, copy, hashlib, io, json, math, os, secrets, shutil, sys, threading, uuid, webbrowser
 from datetime import datetime
 from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +24,7 @@ from contract import (
 from geometry import mesh_geometry, obj_build
 from battle_assets import emit, np_build
 from analysis.spine_bridge.animation import timeline_channel
+from analysis.spine_bridge.common import timeline_value
 from analysis.spine_bridge.writeback import verify_project, writeback
 from PIL import Image
 from UnityPy.helpers.MeshHelper import MeshHandler
@@ -103,6 +104,55 @@ def moves_as_whole(storage, keys):
     return storage == 'constant' or any(k.get('curve') is not None for k in keys)
 
 
+def key_list(ed, keys, rate):
+    """Check a draft's full key list [[time, value], ...] for the channel with the original
+    keys keys, and return it as (time, value) pairs. Each time snaps to the original key
+    time it matches, or else to the whole frame (a multiple of 1/rate s) it is on. The first
+    and last times must not change, so the channel still spans the clip."""
+    require(
+        type(ed) == list
+        and len(ed) >= 2
+        and all(type(k) == list and len(k) == 2 and all(num(x) for x in k) for k in ed),
+        'Invalid bone key',
+    )
+    old = [k.get('time', 0) for k in keys]
+    out = []
+    for t, v in ed:
+        i = bisect.bisect_left(old, t - 1e-6)
+        if i < len(old) and abs(old[i] - t) <= 1e-6:
+            t = old[i]
+        else:
+            frame = round(t * rate)
+            require(abs(t * rate - frame) < 1e-4, '新加的关键帧必须在整帧上')
+            t = frame / rate
+        out.append((t, v))
+    require(out[0][0] == old[0] and out[-1][0] == old[-1], '首尾关键帧的时间不能改')
+    require(all(a[0] < b[0] for a, b in zip(out, out[1:])), '关键帧的时间必须递增')
+    return out
+
+
+def replace_keys(doc, clip, lists):
+    """Put key lists (token -> pairs from key_list) into clip of a Spine document. A combined
+    x/y timeline keeps the key times of both fields: a field without a list keeps its own
+    linear curve, sampled at the times the other field adds."""
+    bones = doc['animations'][clip]['bones']
+    lines = {}
+    for tok, pairs in lists.items():
+        bone, kind, f = tok.split('/')
+        name = kind + f if f in ('x', 'y') and kind + f in bones[bone] else kind
+        lines.setdefault((bone, kind, name), {})[f if name == kind else 'value'] = pairs
+    for (bone, kind, name), new in lines.items():
+        old = bones[bone][name]
+        default = 1 if kind == 'scale' else 0
+        fields = ('x', 'y') if name in ('translate', 'scale') else ('value',)
+        curves = {g: [{'time': t, g: v} for t, v in new[g]] if g in new else old for g in fields}
+        times = sorted({k.get('time', 0) for c in curves.values() for k in c})
+        bones[bone][name] = [
+            {'time': t, **{g: timeline_value(curves[g], t, g, default) for g in fields}}
+            for t in times
+        ]
+
+
 def mesh_view(o, attachments):
     """Positions, 0-based triangles, UVs and the only texture (if just one) of an actor Mesh."""
     verts, faces = mesh_geometry(o)
@@ -164,10 +214,11 @@ class Studio:
         self.mask_groups = mask_groups(self)
         if self.np:
             self._read_np_sources()
-        self.clip_loops = {
-            k: bool(self.actor.obj[int(v['pathID'])].read_typetree()['m_MuscleClip']['m_LoopTime'])
-            for k, v in self.mapping['animations'].items()
-        }
+        self.clip_loops, self.clip_rates = {}, {}
+        for k, v in self.mapping['animations'].items():
+            tree = self.actor.obj[int(v['pathID'])].read_typetree()
+            self.clip_loops[k] = bool(tree['m_MuscleClip']['m_LoopTime'])
+            self.clip_rates[k] = tree['m_SampleRate']
         self.initial = self._starting_draft()
 
     def _texture_files(self):
@@ -355,6 +406,7 @@ class Studio:
                 }
         return {
             'duration': m['duration'],
+            'sampleRate': self.clip_rates[name],
             'tracks': self.doc['animations'][name].get('bones', {}),
             'channels': out,
         }
@@ -452,13 +504,23 @@ class Studio:
                 )
 
     def _check_keys(self, keys):
+        """Each channel edit is either {key number: value} on the original keys or a full key
+        list (key_list), which only linear streamed and dense channels accept."""
         for clip, channels in keys.items():
             for tok, ed in channels.items():
                 ch = self.mapping['animations'][clip]['channels'][tok]
                 ls, f, default = getkeys(self.doc, clip, tok)
                 require(ch['editable'] and len(ls) > 0, 'Channel is locked')
+                if type(ed) == list:
+                    require(
+                        not moves_as_whole(ch['storage'], ls),
+                        'This channel requires a constant offset',
+                    )
+                    key_list(ed, ls, self.clip_rates[clip])
+                    continue
                 require(
-                    all(
+                    type(ed) == dict
+                    and all(
                         n.isdigit() and str(int(n)) == n and 0 <= int(n) < len(ls) and num(v)
                         for n, v in ed.items()
                     ),
@@ -581,9 +643,18 @@ class Studio:
             doc = copy.deepcopy(self.doc)
             for clip, channels in d['keys'].items():
                 for tok, changes in channels.items():
-                    keys, f, _ = getkeys(doc, clip, tok)
-                    for n, v in changes.items():
-                        keys[int(n)][f] = v
+                    if type(changes) == dict:
+                        keys, f, _ = getkeys(doc, clip, tok)
+                        for n, v in changes.items():
+                            keys[int(n)][f] = v
+                # Key numbers refer to the original keys, so the lists go in last.
+                lists = {
+                    tok: key_list(ed, getkeys(self.doc, clip, tok)[0], self.clip_rates[clip])
+                    for tok, ed in channels.items()
+                    if type(ed) == list
+                }
+                if lists:
+                    replace_keys(doc, clip, lists)
             f = work / 'actor.json'
             im = self._copy_images('m', work / 'actor-images', d['textures'])
             registry = install_props(doc, d['props'], im)
