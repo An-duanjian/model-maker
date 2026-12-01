@@ -1,7 +1,7 @@
 """Build a relocatable Win-x64 ZIP from this editor, the tested wheels and CPython 3.13, offline."""
 import argparse, hashlib, importlib.metadata as md, os, shutil, struct, sys, zipfile
 from pathlib import Path
-SRC=Path(__file__).resolve().parent;ROOT=SRC.parents[1];EDITOR=ROOT/'改模工具/battle_assets';LIB=ROOT/'analysis/unity-deps';PY=Path(sys.base_prefix)
+SRC=Path(__file__).resolve().parent;ROOT=SRC.parent;EDITOR=ROOT/'battle_assets';LIB=ROOT/'deps';PY=Path(sys.base_prefix)
 NAME='FGO-Battle-Editor'; parser=argparse.ArgumentParser();parser.add_argument('new_work_dir',type=Path);args=parser.parse_args();work=args.new_work_dir.resolve();work.mkdir(parents=True,exist_ok=False);dest=work/NAME;app=dest/'app';runtime=dest/'runtime';dep=runtime/'packages';ed=app/'editor';bridge=app/'analysis/spine_bridge'
 assert sys.version_info[:2]==(3,13) and os.name=='nt' and struct.calcsize('P')==8
 
@@ -12,17 +12,12 @@ for n in 'app.js index.html library.js part_author.js render.js style.css'.split
 for n in 'ToolboxModel.dll ToolboxModel.deps.json ToolboxModel.runtimeconfig.json'.split():copy(EDITOR/'toolbox-bridge/runtime'/n,ed/'toolbox-bridge/runtime'/n)
 for n in 'contract geometry battle_assets studio_dependencies studio_layers studio_marks studio_masks studio_planar studio_toolbox visual_studio'.split():
     s=(EDITOR/(n+'.py')).read_text('utf8')
-    if n=='contract':s=replace(s,"sys.path[:0]=[str(ROOT),str(ROOT/'analysis/unity-deps')]","sys.path.insert(0,str(Path(__file__).resolve().parents[1]))")
+    if n=='contract':s=replace(s,"sys.path[:0]=[str(ROOT),str(ROOT/'deps')]","sys.path.insert(0,str(Path(__file__).resolve().parents[1]))")
     if n=='battle_assets':s=s[:s.index('\ndef pair_import(')] # web NP import/build functions only
     if n=='visual_studio':s=replace(s,"cut=EX/'np-cutin-205420-preview'","cut=self.np/'cutin-project'")
     text(ed/(n+'.py'),s)
-for n in '__init__ animation bundle clip common mesh preview project props source writeback'.split():
-    s=(ROOT/'analysis/spine_bridge'/(n+'.py')).read_text('utf8');s='\n'.join(line for line in s.split('\n') if not line.startswith('sys.path.insert('));
-    if n=='project':
-        a=s.index('    if source is None:');b=s.index('    from .source import',a);s=s[:a]+'''    require(source is not None, "Select a local actor bundle")
-    model = str(model or Path(source).stem)
-'''+s[b:];s=replace(s,'    from .workspace import write_helpers\n    write_helpers(dest, spine_version)\n','');
-    text(bridge/(n+'.py'),s)
+# The project's spine_bridge is already patched for this package (analysis/README.md).
+for n in '__init__ animation bundle clip common mesh preview project props source writeback'.split():copy(ROOT/'analysis/spine_bridge'/(n+'.py'),bridge/(n+'.py'))
 text(app/'analysis/__init__.py','');copy(SRC/'launcher.py',app/'launcher.py');copy(SRC/'README.md',dest/'README.md')
 (dest/'启动编辑器.cmd').write_bytes(b'@echo off\r\nsetlocal\r\nif not exist "%~dp0runtime\\pythonw.exe" (echo Extract the complete ZIP first. & pause & exit /b 1)\r\nstart "" "%~dp0runtime\\pythonw.exe" -B -X utf8 "%~dp0app\\launcher.py"\r\n')
 for n in 'python.exe pythonw.exe python3.dll python313.dll LICENSE.txt'.split():copy(PY/n,runtime/n)
@@ -45,7 +40,7 @@ for folder in ['tcl8.6','tk8.6','tcl8']:
 # Keep metadata, bundled data/native libraries and licenses; drop tests, build debris and pip launchers.
 exclude={'__pycache__','test','tests','benchmarks','docs','doc','examples','.github','include','_pyinstaller','scripts','bin'}
 badsuffix={'.pyc','.pyo','.iobj','.ipdb','.pdb','.lib','.exp','.h','.hpp','.pxd','.pyx','.pyi','.c','.cpp','.o','.a','.rst','.whl'}
-locked=['archspec','astc-encoder-py','attrs','brotli','etcpak','fmod_toolkit','fsspec','lz4','pillow','pyfmodex','texture2ddecoder','tpk_ar','UnityPy','numpy']; dists={d.metadata['Name'].lower().replace('_','-'):d for d in md.distributions(path=[str(LIB)])};dists['numpy']=md.distribution('numpy');req=[]
+locked=['archspec','astc-encoder-py','attrs','brotli','etcpak','fmod_toolkit','fsspec','lz4','pillow','pyfmodex','texture2ddecoder','tpk_ar','UnityPy','numpy']; dists={d.metadata['Name'].lower().replace('_','-'):d for d in md.distributions(path=[str(LIB)])};req=[]
 for name in locked:
     d=dists[name.lower().replace('_','-')];req.append(d.metadata['Name']+'=='+d.version);base=d._path.parent.resolve()
     for entry in d.files:
