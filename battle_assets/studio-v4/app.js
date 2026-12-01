@@ -1,4 +1,4 @@
-import { renderer, bonesAt, skinned, clamp } from './render.js';
+import { renderer, bonesAt, skinned, clamp, sample } from './render.js';
 const $ = id => document.getElementById(id),
   el = (name, txt) =>
     Object.assign(document.createElement(name), txt === undefined ? {} : { textContent: txt }),
@@ -423,16 +423,15 @@ function currentXYZ() {
 }
 function setKey(n, value) {
   let ch = C().channels[id],
-    orig = ch.values,
-    existing = D.keys[clipName]?.[id] ?? {};
-  let old = existing[n] ?? orig[n];
-  let ed = ch.whole
-    ? Object.fromEntries(orig.map((v, i) => [i, fr((existing[i] ?? v) + value - old)]))
-    : { ...existing, [n]: value };
-  commit(['keys', clipName, id], ed);
+    keys = keysOf(),
+    old = keys[n][1];
+  if (ch.whole) for (let k of keys) k[1] = fr(k[1] + value - old);
+  else keys[n][1] = value;
+  putKeys(keys);
 }
 function nearestKey() {
-  let ts = C()?.channels[id]?.times ?? [0];
+  let ts = keysOf().map(k => k[0]);
+  if (!ts.length) return 0;
   return ts.reduce((a, x, i) => (Math.abs(x - t) < Math.abs(ts[a] - t) ? i : a), 0);
 }
 function inspect() {
@@ -534,22 +533,29 @@ function inspect() {
     let ch = C().channels[id];
     if (!ch) return;
     motionTools(ch);
-    keyNo = clamp(keyNo, 0, ch.times.length - 1);
+    let keys = keysOf();
+    keyNo = clamp(keyNo, 0, keys.length - 1);
     field(
       '关键帧',
       String(keyNo),
       v => {
         stop();
         keyNo = +v;
-        setClock(ch.times[keyNo]);
+        setClock(keys[keyNo][0]);
         inspect();
         drawSoon();
       },
-      { choices: ch.times.map((x, i) => [String(i), `${i + 1} · ${x.toFixed(3)} s`]) },
+      { choices: keys.map(([x], i) => [String(i), `${i + 1} · ${x.toFixed(3)} s`]) },
     );
-    field('关键帧值', fr(D.keys[clipName]?.[id]?.[keyNo] ?? ch.values[keyNo]), v =>
-      setKey(keyNo, v),
-    );
+    field('关键帧值', fr(keys[keyNo][1]), v => setKey(keyNo, v));
+    let rate = C().sampleRate;
+    if (!ch.whole) {
+      field('关键帧时间 / 帧', fr(keys[keyNo][0] * rate), v => moveKey(keyNo, v / rate), {
+        step: '1',
+      });
+      btn('在播放位置加关键帧', () => insertKey(t));
+      btn('删除当前关键帧', () => deleteKey(keyNo));
+    }
     btn(boneLines ? '隐藏骨架' : '显示骨架', () => {
       boneLines = !boneLines;
       inspect();
@@ -558,7 +564,7 @@ function inspect() {
     memo(
       ch.whole
         ? '此通道仅支持整条等量平移；调整一点会同步偏移其余关键帧。'
-        : `可编辑 ${ch.storage} 通道。拖动曲线上的关键帧会改变该点数值，保留原时间。`,
+        : `可编辑 ${ch.storage} 通道。上下拖曲线上的关键帧改数值，左右拖改时间（按整帧，每秒 ${rate} 帧）；双击曲线加关键帧，Delete 删除。首尾关键帧不能删除或改时间。`,
     );
   }
   if (mode === 'np') {
@@ -629,17 +635,54 @@ function inspect() {
 }
 function patchedTracks(name = clipName) {
   if (lastTracks === D && tracks._clip === name) return tracks.value;
-  let tr = structuredClone(clips[name].tracks);
+  let tr = structuredClone(clips[name].tracks),
+    lists = [];
   for (let [tok, ed] of Object.entries(D.keys[name] ?? {})) {
+    if (Array.isArray(ed)) {
+      lists.push([tok, ed]);
+      continue;
+    }
     let [b, k, f] = tok.split('/'),
       ch = tr[b],
       split = ch[k + f],
       arr = split ?? ch[k];
     for (let [n, v] of Object.entries(ed)) arr[n][split ? 'value' : f] = v;
   }
+  // Key numbers refer to the original keys, so the lists go in last, as in the export.
+  replaceKeys(tr, lists);
   tracks = { _clip: name, value: tr };
   lastTracks = D;
   return tr;
+}
+// Put full key lists ([token, [[time, value], ...]] pairs) into Spine bone tracks, as
+// visual_studio.replace_keys does for the export. A combined x/y timeline keeps the key
+// times of both fields; a field without a list keeps its curve, sampled at the new times.
+function replaceKeys(bones, lists) {
+  let lines = new Map();
+  for (let [tok, keys] of lists) {
+    let [b, kind, f] = tok.split('/'),
+      name = (f === 'x' || f === 'y') && bones[b][kind + f] ? kind + f : kind;
+    if (!lines.has(b + '/' + name)) lines.set(b + '/' + name, { b, kind, name, lists: {} });
+    lines.get(b + '/' + name).lists[name === kind ? f : 'value'] = keys;
+  }
+  for (let { b, kind, name, lists: by } of lines.values()) {
+    let old = bones[b][name] ?? [],
+      def = kind === 'scale' ? 1 : 0,
+      fields = name === 'translate' || name === 'scale' ? ['x', 'y'] : ['value'],
+      curves = Object.fromEntries(
+        fields.map(f => [f, by[f] ? by[f].map(([time, v]) => ({ time, [f]: v })) : old]),
+      ),
+      times = [...new Set(fields.flatMap(f => curves[f].map(k => k.time || 0)))].sort(
+        (p, q) => p - q,
+      );
+    bones[b] = {
+      ...bones[b],
+      [name]: times.map(time => ({
+        time,
+        ...Object.fromEntries(fields.map(f => [f, sample(curves[f], time, f, def)])),
+      })),
+    };
+  }
 }
 const axes = () => ['XYZ'.indexOf(plane[0]), 'XYZ'.indexOf(plane[1])];
 function range(xs, cut = 0) {
@@ -726,15 +769,101 @@ function timeline() {
   line(pos(t), 25, pos(t), H - 20, '#f2c676', 1.5);
   set('stamp', `${Object.keys(I.events).length} 个事件 · 拖动节点改时间，不模拟粒子与音频`);
 }
-function keyValues() {
-  let c = C().channels[id];
-  return c.values.map(
-    (v, i) =>
-      curveDrag?.values?.[i] ??
-      (gesture?.op === 'gizmo' ? gesture.values[i] : undefined) ??
-      D.keys[clipName]?.[id]?.[i] ??
-      v,
-  );
+// A bone channel's keys in the draft, as [time, value] pairs. The draft stores either
+// {key number: value} on the original keys or, once keys are added, deleted or moved,
+// the full list (channels that are not `whole` only).
+function keysOf(tok = id, name = clipName) {
+  let ch = clips[name]?.channels[tok],
+    ed = D.keys[name]?.[tok];
+  if (!ch) return [];
+  if (Array.isArray(ed)) return ed.map(k => [...k]);
+  return ch.times.map((s, i) => [s, ed?.[i] ?? ch.values[i]]);
+}
+// The keys on screen: those of a drag in progress, else the draft's.
+function liveKeys() {
+  return curveDrag?.keys ?? (gesture?.op === 'gizmo' ? gesture.keys : null) ?? keysOf();
+}
+// Store a channel's keys in the smallest draft form: no entry for the original keys,
+// key numbers when only values changed, else the full list.
+function putKeys(keys, tok = id) {
+  let ch = C().channels[tok],
+    same = keys.length === ch.times.length && keys.every(([s], i) => s === ch.times[i]),
+    ed = keys;
+  if (same) {
+    ed = {};
+    keys.forEach(([, v], i) => {
+      if (v !== ch.values[i]) ed[i] = v;
+    });
+  }
+  let edits = { ...D.keys[clipName] },
+    all = { ...D.keys };
+  if (same && !Object.keys(ed).length) delete edits[tok];
+  else edits[tok] = ed;
+  if (Object.keys(edits).length) all[clipName] = edits;
+  else delete all[clipName];
+  commitDraft({ ...D, keys: all });
+}
+// New key times must be whole frames of the clip (multiples of 1/sampleRate s).
+const onFrame = s => Math.round(s * C().sampleRate) / C().sampleRate;
+function insertKey(time) {
+  let ch = C()?.channels[id];
+  if (!ch) return;
+  if (ch.whole) {
+    error(Error('此通道只能整条偏移，不能加关键帧'));
+    return;
+  }
+  let keys = keysOf(),
+    s = onFrame(time),
+    at = keys.findIndex(([x]) => x > s - 1e-6);
+  if (at >= 0 && Math.abs(keys[at][0] - s) <= 1e-6) {
+    keyNo = at;
+    setClock(keys[at][0]);
+    inspect();
+    drawSoon();
+    return;
+  }
+  if (at <= 0) {
+    error(Error('只能在首尾关键帧之间加关键帧'));
+    return;
+  }
+  let [a, va] = keys[at - 1],
+    [b, vb] = keys[at];
+  keys.splice(at, 0, [s, fr(va + ((vb - va) * (s - a)) / (b - a))]);
+  keyNo = at;
+  setClock(s);
+  putKeys(keys);
+}
+function deleteKey(n) {
+  let ch = C()?.channels[id],
+    keys = keysOf();
+  if (!ch) return;
+  if (ch.whole || n <= 0 || n >= keys.length - 1) {
+    error(Error(ch.whole ? '此通道只能整条偏移，不能删关键帧' : '首尾关键帧不能删除'));
+    return;
+  }
+  keys.splice(n, 1);
+  keyNo = keys.reduce((a, [x], i) => (Math.abs(x - t) < Math.abs(keys[a][0] - t) ? i : a), 0);
+  putKeys(keys);
+}
+// The whole frame nearest time strictly between key n's neighbours, or its own time if
+// it stays within half a frame of it (keys off the frame grid keep their time).
+function frameBetween(keys, n, time) {
+  let rate = C().sampleRate,
+    lo = Math.floor(keys[n - 1][0] * rate + 1e-4) + 1,
+    hi = Math.ceil(keys[n + 1][0] * rate - 1e-4) - 1;
+  if (Math.abs(time - keys[n][0]) < 0.5 / rate || lo > hi) return keys[n][0];
+  return clamp(Math.round(time * rate), lo, hi) / rate;
+}
+function moveKey(n, time) {
+  let keys = keysOf();
+  if (C().channels[id].whole || n <= 0 || n >= keys.length - 1) throw Error('首尾关键帧不能改时间');
+  let s = Math.abs(time - keys[n][0]) < 1e-6 ? keys[n][0] : onFrame(time);
+  if (!(s > keys[n - 1][0] + 1e-6 && s < keys[n + 1][0] - 1e-6))
+    throw Error('新时间必须在相邻两个关键帧之间');
+  if (s === keys[n][0]) return;
+  keys[n][0] = s;
+  setClock(s);
+  putKeys(keys);
 }
 // The viewport belongs to a clip, not to the editable draft. Neither zooming nor
 // seeking changes a key. Original key indices are retained even outside the window.
@@ -798,8 +927,8 @@ function panWindow(start) {
   drawSoon();
 }
 function stepKey(dir) {
-  const ts = C()?.channels[id]?.times;
-  if (!ts?.length) return;
+  const ts = keysOf().map(k => k[0]);
+  if (!ts.length) return;
   stop();
   let k = dir > 0 ? ts.findIndex(v => v > t + 1e-7) : ts.findLastIndex(v => v < t - 1e-7);
   if (k < 0) k = dir > 0 ? ts.length - 1 : 0;
@@ -881,8 +1010,9 @@ function graph() {
     set('curveReadout', '选择可编辑的骨骼通道');
     return;
   }
-  const ts = ch.times,
-    v = keyValues(),
+  const keys = liveKeys(),
+    ts = keys.map(k => k[0]),
+    v = keys.map(k => k[1]),
     n = v.length,
     ki = clamp(keyNo, 0, n - 1);
   let lo = 0,
@@ -890,9 +1020,14 @@ function graph() {
   while (lo + 1 < n && ts[lo + 1] < start) lo++;
   while (hi > 0 && ts[hi - 1] > end) hi--;
   const local = v.slice(lo, hi + 1);
+  // A flat channel still gets room to drag a key: at least ±2 (° or px), ±0.02 for scale.
   let min = Math.min(...local),
     max = Math.max(...local),
-    pad = Math.max((max - min) * 0.18, Math.abs(max) * 0.005, 0.005);
+    pad = Math.max(
+      (max - min) * 0.18,
+      Math.abs(max) * 0.005,
+      id.split('/')[1] === 'scale' ? 0.02 : 2,
+    );
   let low = curveDrag?.low ?? min - pad,
     high = curveDrag?.high ?? max + pad;
   const py = val => bottom - ((val - low) / (high - low)) * ph;
@@ -939,14 +1074,18 @@ function graph() {
     ctx.fillStyle = col;
     ctx.fill();
   };
+  // Orange marks a key the draft changed or added.
+  const stored = keysOf(),
+    orig = new Map(ch.times.map((s, i) => [s, ch.values[i]])),
+    changed = i => stored[i] !== undefined && orig.get(stored[i][0]) !== stored[i][1];
   let sel;
   for (let p of curvePts) {
     if (p.k === ki) {
       sel = p;
       continue;
     }
-    if (p.x - lastX < 7 && D.keys[clipName]?.[id]?.[p.k] === undefined) continue;
-    dots(p, 2.7, D.keys[clipName]?.[id]?.[p.k] === undefined ? '#ace4d6' : '#e3aa78');
+    if (p.x - lastX < 7 && !changed(p.k)) continue;
+    dots(p, 2.7, changed(p.k) ? '#e3aa78' : '#ace4d6');
     lastX = p.x;
   }
   if (t >= start - 1e-8 && t <= end + 1e-8) line(px(t), 21, px(t), h, '#f5bd65');
@@ -1095,10 +1234,15 @@ function draw() {
     let tr = patchedTracks(),
       live = curveDrag ?? (gesture?.op === 'gizmo' ? gesture : null);
     if (live) {
+      // A copy, so the drag does not touch the tracks cached for the draft.
+      tr = { ...tr };
       let [bn, kn, ff] = id.split('/'),
-        split = tr[bn][kn + ff],
-        keys = split ?? tr[bn][kn];
-      live.values.forEach((v, i) => (keys[i][split ? 'value' : ff] = v));
+        name = tr[bn][kn + ff] ? kn + ff : kn,
+        f = name === kn ? ff : 'value',
+        arr = tr[bn][name];
+      if (arr.length === live.keys.length && arr.every((k, i) => (k.time || 0) === live.keys[i][0]))
+        tr[bn] = { ...tr[bn], [name]: arr.map((k, i) => ({ ...k, [f]: live.keys[i][1] })) };
+      else replaceKeys(tr, [[id, live.keys]]);
     }
     mat = bonesAt(pose, tr, t);
     let parts = costume(mat);
@@ -1306,9 +1450,16 @@ function pointerStart(e) {
   if (mode === 'bone') {
     if (gizmo && Math.hypot(x - gizmo.x, y - gizmo.y) < 14) {
       keyNo = nearestKey();
-      setClock(C().channels[id].times[keyNo]);
-      let start = keyValues();
-      gesture = { op: 'gizmo', ...gizmo, startX: x, startY: y, start, values: [...start] };
+      let start = keysOf();
+      setClock(start[keyNo][0]);
+      gesture = {
+        op: 'gizmo',
+        ...gizmo,
+        startX: x,
+        startY: y,
+        start,
+        keys: start.map(k => [...k]),
+      };
       inspect();
       drawSoon();
       return;
@@ -1361,7 +1512,10 @@ function pointerMove(e) {
       let k = (x - z.startX) * z.ux + (y - z.startY) * z.uy;
       delta = k / (z.kind === 'scale' ? 42 : z.perUnit);
     }
-    z.values = z.start.map((v, i) => v + (C().channels[id].whole || i === keyNo ? delta : 0));
+    z.keys = z.start.map(([s, v], i) => [
+      s,
+      v + (C().channels[id].whole || i === keyNo ? delta : 0),
+    ]);
   } else if (z.op === 'scrub') setClock(((x - 66) / (W - 83)) * I.duration);
   else if (z.op === 'vertex' || z.op === 'camera') {
     let [a, b] = axes();
@@ -1386,7 +1540,7 @@ function endGesture(cancel = false) {
   }
   if (z.op === 'gizmo') {
     lastTracks = null;
-    if (!cancel && z.start[keyNo] !== z.values[keyNo]) setKey(keyNo, fr(z.values[keyNo]));
+    if (!cancel && z.start[keyNo][1] !== z.keys[keyNo][1]) setKey(keyNo, fr(z.keys[keyNo][1]));
     drawSoon();
     return;
   }
@@ -1447,11 +1601,15 @@ function seekOnCurve(x) {
 }
 function updateKeyFields() {
   const ch = C()?.channels[id],
-    sel = $('tools').querySelector('[data-field="关键帧"]'),
-    inp = $('tools').querySelector('[data-field="关键帧值"]');
-  if (!ch || !sel || !inp) return;
+    tools = $('tools'),
+    sel = tools.querySelector('[data-field="关键帧"]'),
+    inp = tools.querySelector('[data-field="关键帧值"]'),
+    at = tools.querySelector('[data-field="关键帧时间 / 帧"]'),
+    k = liveKeys()[keyNo];
+  if (!ch || !sel || !inp || !k) return;
   sel.value = keyNo;
-  inp.value = fr(curveDrag?.values[keyNo] ?? D.keys[clipName]?.[id]?.[keyNo] ?? ch.values[keyNo]);
+  inp.value = fr(k[1]);
+  if (at) at.value = fr(k[0] * C().sampleRate);
 }
 curve.onpointerdown = e => {
   if (!validGeom() || curveGesture || e.button > 1) return;
@@ -1466,21 +1624,30 @@ curve.onpointerdown = e => {
   curveGesture = { type: pan ? 'pan' : p ? 'key' : 'seek', pid: e.pointerId, x, start: winStart };
   if (p) {
     keyNo = p.k;
-    setClock(C().channels[id].times[keyNo]);
-    let vals = keyValues();
-    curveDrag = { ...curveGeom, y, start: vals, values: [...vals] };
+    let keys = keysOf();
+    setClock(keys[keyNo][0]);
+    // The first few pixels decide whether the drag changes the value or the time.
+    curveDrag = { ...curveGeom, x, y, start: keys, keys: keys.map(k => [...k]), axis: '' };
     updateKeyFields();
     drawSoon();
   } else if (!pan) seekOnCurve(x);
 };
+// Whether key n of keys can move in time: not in a `whole` channel, and not the first or last.
+const timeMovable = (keys, n) => !C().channels[id].whole && n > 0 && n < keys.length - 1;
 curve.onpointermove = e => {
   if (!validGeom()) return;
   let [x, y] = point(e, curve),
     gs = curveGesture;
   if (!gs) {
     let p = y > 21 && nearest(x, y, curvePts, 9);
-    curve.style.cursor = e.altKey ? 'grab' : p ? 'ns-resize' : 'crosshair';
-    curve.title = p ? `第 ${p.k + 1} 点 · ${C().channels[id].times[p.k].toFixed(3)} s` : '';
+    curve.style.cursor = e.altKey
+      ? 'grab'
+      : p
+        ? timeMovable(liveKeys(), p.k)
+          ? 'move'
+          : 'ns-resize'
+        : 'crosshair';
+    curve.title = p ? `第 ${p.k + 1} 点 · ${liveKeys()[p.k][0].toFixed(3)} s` : '';
     return;
   }
   if (e.pointerId !== gs.pid) return;
@@ -1488,8 +1655,22 @@ curve.onpointermove = e => {
   else if (gs.type === 'seek') seekOnCurve(x);
   else if (curveDrag) {
     const z = curveDrag,
-      delta = ((z.y - y) * (z.high - z.low)) / z.ph;
-    z.values = z.start.map((v, i) => v + (C().channels[id].whole || i === keyNo ? delta : 0));
+      dx = Math.abs(x - z.x),
+      dy = Math.abs(y - z.y);
+    if (!z.axis && !timeMovable(z.start, keyNo)) z.axis = 'value';
+    if (!z.axis && Math.max(dx, dy) > 4) z.axis = dx > dy ? 'time' : 'value';
+    if (z.axis === 'time') {
+      let s = frameBetween(z.start, keyNo, z.start[keyNo][0] + ((x - z.x) / z.pw) * z.span);
+      z.keys = z.start.map(k => [...k]);
+      z.keys[keyNo][0] = s;
+      setClock(s);
+    } else if (z.axis === 'value') {
+      const delta = ((z.y - y) * (z.high - z.low)) / z.ph;
+      z.keys = z.start.map(([s, v], i) => [
+        s,
+        v + (C().channels[id].whole || i === keyNo ? delta : 0),
+      ]);
+    }
     updateKeyFields();
     drawSoon();
   }
@@ -1498,15 +1679,24 @@ function endCurve(e, cancel) {
   if (!curveGesture || curveGesture.pid !== e.pointerId) return;
   let z = curveDrag;
   cancelCurveInput();
-  if (z && !cancel && fr(z.values[keyNo]) !== fr(z.start[keyNo]))
-    setKey(keyNo, fr(z.values[keyNo]));
+  if (z && !cancel && z.keys[keyNo][0] !== z.start[keyNo][0]) putKeys(z.keys);
+  else if (z && !cancel && fr(z.keys[keyNo][1]) !== fr(z.start[keyNo][1]))
+    setKey(keyNo, fr(z.keys[keyNo][1]));
   else {
+    if (z) setClock(z.start[keyNo][0]);
     updateKeyFields();
     drawSoon();
   }
 }
 curve.onpointerup = e => endCurve(e, false);
 curve.onlostpointercapture = curve.onpointercancel = e => endCurve(e, true);
+curve.ondblclick = e => {
+  if (!validGeom()) return;
+  const [x, y] = point(e, curve),
+    z = curveGeom;
+  if (x < z.left || y <= 21 || nearest(x, y, curvePts, 9)) return;
+  insertKey(z.start + clamp((x - z.left) / z.pw, 0, 1) * z.span);
+};
 curve.onwheel = e => {
   if (!validGeom() || curveGesture) return;
   e.preventDefault();
@@ -1526,6 +1716,11 @@ $('zoomOut').onclick = () => zoomWindow(2);
 $('zoomAll').onclick = () => zoomWindow(Infinity);
 curve.onkeydown = e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === 'Delete' || e.key === 'Insert') {
+    e.preventDefault();
+    if (validGeom() && !curveGesture) e.key === 'Delete' ? deleteKey(keyNo) : insertKey(t);
+    return;
+  }
   if (['ArrowLeft', 'ArrowRight', ' ', '+', '=', '-', 'Home'].includes(e.key)) {
     e.preventDefault();
     if (e.key === ' ') $('play').click();
@@ -2474,17 +2669,20 @@ $('importPart').onchange = async e => {
   }
 };
 function motionTools(ch) {
-  let name = id.split('/')[0];
+  let name = id.split('/')[0],
+    keys = keysOf();
   memo('当前骨骼：' + boneLabel(name) + '。暖色叠层标出由此骨及子骨主要控制的部件。');
-  if (ch.whole || ch.times.length < 3) {
-    memo('这个通道不能写入新循环。选择同部位标记「可塑」的通道。');
+  if (ch.whole || keys.length < 3) {
+    memo(
+      ch.whole
+        ? '这个通道不能写入新循环。选择同部位标记「可塑」的通道。'
+        : '这个通道只有首尾两个关键帧。先在曲线上双击加关键帧，再写入循环。',
+    );
     return;
   }
   let transformed = fn => {
-    let vals = keyValues(),
-      ed = {};
-    ch.times.forEach((s, i) => (ed[i] = fr(fn(vals, s, i))));
-    commit(['keys', clipName, id], ed);
+    let vals = keys.map(k => k[1]);
+    putKeys(keys.map(([s], i) => [s, fr(fn(vals, s, i))]));
   };
   btn('反转运动方向', () => transformed((v, s, i) => 2 * v[0] - v[i]));
   field(
@@ -2498,10 +2696,10 @@ function motionTools(ch) {
   );
   field('摆幅 / 当前通道单位', amp, v => (amp = v));
   btn('写入往返循环', () => {
-    let t0 = ch.times[0],
-      span = ch.times.at(-1) - t0;
-    if (span <= 0 || ch.times.length < repeats * 2 + 1) {
-      error(Error('关键帧数不足以表示这些循环，请减少次数'));
+    let t0 = keys[0][0],
+      span = keys.at(-1)[0] - t0;
+    if (span <= 0 || keys.length < repeats * 2 + 1) {
+      error(Error('关键帧数不足以表示这些循环，请减少次数或先加关键帧'));
       return;
     }
     transformed((v, s) => v[0] + amp * Math.sin((2 * Math.PI * repeats * (s - t0)) / span));
