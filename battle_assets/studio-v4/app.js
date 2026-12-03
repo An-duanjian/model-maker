@@ -47,6 +47,7 @@ let I,
   erase = false,
   plane = 'ZY',
   boneLines = false,
+  posing = false,
   wire = true,
   t = 0,
   playing = false,
@@ -68,6 +69,7 @@ let I,
   opBusy = false,
   rev = 0;
 let gizmo = null,
+  poseHandle = null,
   hover = null,
   meshPreviewDelta = {},
   lastVerts = null;
@@ -364,6 +366,7 @@ async function select(v, fit = true) {
 async function changeMode(m) {
   authorPick = null;
   $('newPart').hidden = m !== 'parts' || !I?.partAuthoring;
+  $('poseMode').hidden = m !== 'bone';
   autoFrame = true;
   const seq = ++rev;
   stop();
@@ -532,6 +535,7 @@ function inspect() {
   if (mode === 'bone' && C()) {
     let ch = C().channels[id];
     if (!ch) return;
+    if (posing) poseTools();
     motionTools(ch);
     let keys = keysOf();
     keyNo = clamp(keyNo, 0, keys.length - 1);
@@ -781,11 +785,18 @@ function keysOf(tok = id, name = clipName) {
 }
 // The keys on screen: those of a drag in progress, else the draft's.
 function liveKeys() {
-  return curveDrag?.keys ?? (gesture?.op === 'gizmo' ? gesture.keys : null) ?? keysOf();
+  return liveLists().find(([k]) => k === id)?.[1] ?? keysOf();
 }
-// Store a channel's keys in the smallest draft form: no entry for the original keys,
-// key numbers when only values changed, else the full list.
-function putKeys(keys, tok = id) {
+// The channels a drag in progress is changing, as [token, keys] pairs.
+function liveLists() {
+  if (curveDrag) return [[id, curveDrag.keys]];
+  if (gesture?.op === 'gizmo') return [[id, gesture.keys]];
+  if (gesture?.op === 'pose') return Object.entries(gesture.keys);
+  return [];
+}
+// D.keys with channel tok of this clip set to keys, in the smallest draft form: no entry
+// for the original keys, key numbers when only values changed, else the full list.
+function withKeys(all, tok, keys) {
   let ch = C().channels[tok],
     same = keys.length === ch.times.length && keys.every(([s], i) => s === ch.times[i]),
     ed = keys;
@@ -795,12 +806,21 @@ function putKeys(keys, tok = id) {
       if (v !== ch.values[i]) ed[i] = v;
     });
   }
-  let edits = { ...D.keys[clipName] },
-    all = { ...D.keys };
+  let edits = { ...all[clipName] };
+  all = { ...all };
   if (same && !Object.keys(ed).length) delete edits[tok];
   else edits[tok] = ed;
   if (Object.keys(edits).length) all[clipName] = edits;
   else delete all[clipName];
+  return all;
+}
+function putKeys(keys, tok = id) {
+  commitDraft({ ...D, keys: withKeys(D.keys, tok, keys) });
+}
+// Several channels in one undo step; lists holds [token, keys] pairs.
+function putChannels(lists) {
+  let all = D.keys;
+  for (let [tok, keys] of lists) all = withKeys(all, tok, keys);
   commitDraft({ ...D, keys: all });
 }
 // New key times must be whole frames of the clip (multiples of 1/sampleRate s).
@@ -864,6 +884,60 @@ function moveKey(n, time) {
   keys[n][0] = s;
   setClock(s);
   putKeys(keys);
+}
+// Pose mode edits a whole bone at the playback position: its rotate channel with the ring
+// and its translate x/y channels with the cross. It only edits channels the clip already has.
+function poseChannels(bn) {
+  let ch = C()?.channels ?? {};
+  return {
+    rotate: [bn + '/rotate/value'].filter(k => ch[k]),
+    move: [bn + '/translate/x', bn + '/translate/y'].filter(k => ch[k]),
+  };
+}
+const keyAt = (keys, s) => keys.findIndex(([x]) => Math.abs(x - s) <= 1e-6);
+// The value of channel tok at time s, sampled as the preview does.
+function trackValue(tok, s) {
+  let [b, k, f] = tok.split('/'),
+    tr = patchedTracks()[b] ?? {},
+    split = tr[k + f];
+  return sample(split ?? tr[k], s, split ? 'value' : f, k === 'scale' ? 1 : 0);
+}
+// Where a pose edit of the channels toks goes: the playback position if each of them has a
+// key there, else the nearest whole frame. A channel without a key at that time gets one,
+// with the value it already has there. A `whole` channel moves as a whole instead (at = -1).
+function posePlan(toks) {
+  let whole = k => C().channels[k].whole,
+    s = toks.every(k => whole(k) || keyAt(keysOf(k), t) >= 0) ? t : onFrame(t),
+    plan = { time: s, keys: {}, at: {}, base: {} };
+  for (let k of toks) {
+    let keys = keysOf(k),
+      i = keyAt(keys, s);
+    plan.base[k] = i >= 0 ? keys[i][1] : trackValue(k, s);
+    if (i < 0 && !whole(k)) {
+      i = keys.findIndex(([x]) => x > s);
+      if (i <= 0) throw Error('只能在首尾关键帧之间加关键帧');
+      keys.splice(i, 0, [s, fr(plan.base[k])]);
+    }
+    plan.keys[k] = keys;
+    plan.at[k] = whole(k) ? -1 : i;
+  }
+  return plan;
+}
+// The plan's keys with deltas[token] added at the plan's time, as [token, keys] pairs.
+function poseKeys(plan, deltas) {
+  return Object.entries(deltas).map(([k, d]) => [
+    k,
+    plan.keys[k].map(([s, v], i) => [s, plan.at[k] < 0 || i === plan.at[k] ? fr(v + d) : v]),
+  ]);
+}
+// Store a pose edit as one undo step. Returns false if it changes nothing.
+function putPose(plan, deltas) {
+  let lists = poseKeys(plan, Object.fromEntries(Object.entries(deltas).filter(([, d]) => fr(d))));
+  if (!lists.length) return false;
+  setClock(plan.time);
+  keyNo = lists.some(([k]) => k === id) && plan.at[id] >= 0 ? plan.at[id] : nearestKey();
+  putChannels(lists);
+  return true;
 }
 // The viewport belongs to a clip, not to the editable draft. Neither zooming nor
 // seeking changes a key. Original key indices are retained even outside the window.
@@ -1131,6 +1205,7 @@ function draw() {
   g.clearRect(0, 0, w, h);
   wc.style.visibility = 'hidden';
   hit = [];
+  gizmo = poseHandle = null;
   if (mode === 'bone') graph();
   if (!id && mode !== 'parts') return;
   if (['np', 'shot', 'cam'].includes(mode)) drawFilm();
@@ -1232,17 +1307,22 @@ function draw() {
   }
   if ((mode === 'parts' || (mode === 'bone' && C()?.channels[id])) && pose && C()) {
     let tr = patchedTracks(),
-      live = curveDrag ?? (gesture?.op === 'gizmo' ? gesture : null);
-    if (live) {
+      live = liveLists();
+    if (live.length) {
       // A copy, so the drag does not touch the tracks cached for the draft.
       tr = { ...tr };
-      let [bn, kn, ff] = id.split('/'),
-        name = tr[bn][kn + ff] ? kn + ff : kn,
-        f = name === kn ? ff : 'value',
-        arr = tr[bn][name];
-      if (arr.length === live.keys.length && arr.every((k, i) => (k.time || 0) === live.keys[i][0]))
-        tr[bn] = { ...tr[bn], [name]: arr.map((k, i) => ({ ...k, [f]: live.keys[i][1] })) };
-      else replaceKeys(tr, [[id, live.keys]]);
+      let moved = [];
+      for (let [tok, keys] of live) {
+        let [bn, kn, ff] = tok.split('/'),
+          name = tr[bn][kn + ff] ? kn + ff : kn,
+          f = name === kn ? ff : 'value',
+          arr = tr[bn][name];
+        // Same key times: change the values and keep each key's curve.
+        if (arr.length === keys.length && arr.every((k, i) => (k.time || 0) === keys[i][0]))
+          tr[bn] = { ...tr[bn], [name]: arr.map((k, i) => ({ ...k, [f]: keys[i][1] })) };
+        else moved.push([tok, keys]);
+      }
+      replaceKeys(tr, moved);
     }
     mat = bonesAt(pose, tr, t);
     let parts = costume(mat);
@@ -1279,9 +1359,102 @@ function draw() {
         circle(x, y, sel ? 5 : 1.5, sel ? '#ffd88a' : '#acdbd1');
       }
     }
-    drawGizmo();
+    if (posing) drawPose();
+    else drawGizmo();
     set('stamp', gpu ? '贴图蒙皮 · 二维投影预览' : '骨架预览 · WebGL 不可用');
   }
+}
+// Pose mode's handles on the selected bone: a ring to turn it, with a dot on the ring along
+// the bone's x axis, and a cross at its origin to move it. Only for channels it has here.
+const RING = 36,
+  RING_COLOR = '#62d6ff',
+  CROSS_COLOR = '#8cf5a0',
+  AXIS_COLOR = '#ffffff';
+function drawPose() {
+  let bn = id.split('/')[0],
+    { rotate, move } = poseChannels(bn),
+    m = mat[pose._idx[bn]];
+  if (!m || !(rotate.length || move.length)) return;
+  let [ox, oy] = map(m[4], m[5]);
+  if (rotate.length) {
+    g.strokeStyle = RING_COLOR;
+    g.lineWidth = 2;
+    g.beginPath();
+    g.arc(ox, oy, RING, 0, 7);
+    g.stroke();
+    let len = Math.hypot(m[0], m[2]);
+    if (len > 1e-9) circle(ox + (m[0] / len) * RING, oy - (m[2] / len) * RING, 5, AXIS_COLOR);
+  }
+  if (move.length) {
+    line(ox - 10, oy, ox + 10, oy, CROSS_COLOR, 2);
+    line(ox, oy - 10, ox, oy + 10, CROSS_COLOR, 2);
+  }
+  text(
+    boneLabel(bn) + ' · 姿势',
+    clamp(ox + RING + 6, 5, Math.max(6, W - 170)),
+    clamp(oy - RING + 8, 15, H - 15),
+  );
+  poseHandle = { bn, ox, oy, rotate, move };
+}
+// The channels a press at (x, y) on pose mode's handles would edit, or null.
+function poseTarget(x, y) {
+  let h = poseHandle,
+    r = h && Math.hypot(x - h.ox, y - h.oy);
+  if (!h) return null;
+  if (h.move.length && r < 12) return h.move;
+  if (h.rotate.length && Math.abs(r - RING) < 8) return h.rotate;
+  return null;
+}
+const deg = Math.PI / 180,
+  wrap = a => ((((a + 180) % 360) + 360) % 360) - 180;
+// The angle in degrees of world direction (x, y) in the frame of parent matrix q. It is off
+// by a constant 180° when q mirrors, which cancels in the differences it is used for.
+const parentAngle = (q, x, y) => Math.atan2(q[0] * y - q[2] * x, q[3] * x - q[1] * y) / deg;
+function startPose(toks, x, y) {
+  let plan = posePlan(toks),
+    bn = poseHandle.bn;
+  setClock(plan.time);
+  // The bone's matrices at the edit's time. A drag changes this bone only, so its parent stays.
+  let m = bonesAt(pose, patchedTracks(), plan.time),
+    i = pose._idx[bn],
+    b = m[i],
+    q = m[pose._idx[pose.bones[i].parent]] ?? [1, 0, 0, 1, 0, 0],
+    [ox, oy] = map(b[4], b[5]),
+    z = { op: 'pose', plan, toks, q, x, y, ox, oy, deltas: {}, keys: {} };
+  if (toks[0].endsWith('/rotate/value')) {
+    // The bone's x axis, or its parent's if it is scaled to nothing.
+    z.dir = Math.hypot(b[0], b[2]) > 1e-9 ? [b[0], b[2]] : [q[0], q[2]];
+    z.angle = Math.atan2(oy - y, x - ox) / deg;
+    z.turn = 0;
+    z.local = parentAngle(q, ...z.dir);
+  } else if (Math.abs(q[0] * q[3] - q[1] * q[2]) < 1e-12)
+    throw Error('该帧父骨骼缩放为零，不能移动这根骨骼');
+  for (let k of toks) z.deltas[k] = 0;
+  z.keys = Object.fromEntries(poseKeys(plan, z.deltas));
+  gesture = z;
+}
+// A pose drag to (x, y): the ring turns the bone's x axis on screen by the angle the pointer
+// has turned around its origin; the cross moves the origin with the pointer.
+function dragPose(z, x, y) {
+  if (z.dir) {
+    let a = Math.atan2(z.oy - y, x - z.ox) / deg;
+    z.turn += wrap(a - z.angle);
+    z.angle = a;
+    let c = Math.cos(z.turn * deg),
+      s = Math.sin(z.turn * deg),
+      [dx, dy] = z.dir,
+      local = parentAngle(z.q, dx * c - dy * s, dx * s + dy * c);
+    z.deltas[z.toks[0]] += wrap(local - z.local);
+    z.local = local;
+  } else {
+    let q = z.q,
+      det = q[0] * q[3] - q[1] * q[2],
+      wx = (x - z.x) / cam.s,
+      wy = (z.y - y) / cam.s;
+    for (let k of z.toks)
+      z.deltas[k] = k.endsWith('/x') ? (q[3] * wx - q[1] * wy) / det : (q[0] * wy - q[2] * wx) / det;
+  }
+  z.keys = Object.fromEntries(poseKeys(z.plan, z.deltas));
 }
 function drawGizmo() {
   gizmo = null;
@@ -1448,6 +1621,19 @@ function pointerStart(e) {
     drawSoon();
   }
   if (mode === 'bone') {
+    let toks = posing && poseTarget(x, y);
+    if (toks) {
+      try {
+        startPose(toks, x, y);
+      } catch (ex) {
+        error(ex);
+        return;
+      }
+      if (gesture.plan.at[id] >= 0) keyNo = gesture.plan.at[id];
+      inspect();
+      drawSoon();
+      return;
+    }
     if (gizmo && Math.hypot(x - gizmo.x, y - gizmo.y) < 14) {
       keyNo = nearestKey();
       let start = keysOf();
@@ -1487,6 +1673,10 @@ function pointerMove(e) {
       hover = point(e);
       drawSoon();
     }
+    if (mode === 'bone') {
+      let toks = posing && poseTarget(...point(e));
+      view.style.cursor = !toks ? '' : toks[0].endsWith('/rotate/value') ? 'grab' : 'move';
+    }
     return;
   }
   let [x, y] = point(e),
@@ -1516,6 +1706,9 @@ function pointerMove(e) {
       s,
       v + (C().channels[id].whole || i === keyNo ? delta : 0),
     ]);
+  } else if (z.op === 'pose') {
+    dragPose(z, x, y);
+    updateKeyFields();
   } else if (z.op === 'scrub') setClock(((x - 66) / (W - 83)) * I.duration);
   else if (z.op === 'vertex' || z.op === 'camera') {
     let [a, b] = axes();
@@ -1542,6 +1735,14 @@ function endGesture(cancel = false) {
     lastTracks = null;
     if (!cancel && z.start[keyNo][1] !== z.keys[keyNo][1]) setKey(keyNo, fr(z.keys[keyNo][1]));
     drawSoon();
+    return;
+  }
+  if (z.op === 'pose') {
+    if (cancel || !putPose(z.plan, z.deltas)) {
+      keyNo = nearestKey();
+      inspect();
+      drawSoon();
+    }
     return;
   }
   if (cancel) {
@@ -1593,7 +1794,10 @@ function seekOnCurve(x) {
   if (!validGeom()) return;
   setClock(z.start + clamp((x - z.left) / z.pw, 0, 1) * z.span);
   let k = nearestKey();
-  if (k !== keyNo) {
+  if (posing) {
+    keyNo = k;
+    inspect();
+  } else if (k !== keyNo) {
     keyNo = k;
     updateKeyFields();
   }
@@ -1762,6 +1966,13 @@ $('foldTools').onclick = () => {
 $('fit').onclick = () => {
   autoFrame = true;
   cam = null;
+  drawSoon();
+};
+$('poseMode').onclick = () => {
+  posing = !posing;
+  $('poseMode').classList.toggle('on', posing);
+  $('poseMode').setAttribute('aria-pressed', String(posing));
+  inspect();
   drawSoon();
 };
 $('assets').onchange = () => select($('assets').value, mode !== 'bone').catch(error);
@@ -2668,6 +2879,45 @@ $('importPart').onchange = async e => {
     error(ex);
   }
 };
+// Pose mode's fields: the selected bone's rotation and position where a pose edit would go.
+function poseTools() {
+  let { rotate, move } = poseChannels(id.split('/')[0]);
+  if (!rotate.length && !move.length) {
+    memo('姿势模式：这根骨骼在此动作里没有可编辑的旋转或位移通道。');
+    return;
+  }
+  for (let toks of [rotate, move]) {
+    if (!toks.length) continue;
+    let plan;
+    try {
+      plan = posePlan(toks);
+    } catch (e) {
+      memo('姿势模式：' + e.message);
+      continue;
+    }
+    for (let k of toks) {
+      let f = k.split('/')[2],
+        name = f === 'value' ? '旋转 / °' : '位移 ' + f.toUpperCase(),
+        note = C().channels[k].whole
+          ? '（整条偏移）'
+          : keyAt(keysOf(k), plan.time) < 0
+            ? '（插值）'
+            : '';
+      field(
+        name + note,
+        fr(plan.base[k]),
+        v => {
+          let p = posePlan(toks);
+          putPose(p, { [k]: v - p.base[k] });
+        },
+        { name },
+      );
+    }
+  }
+  memo(
+    '姿势模式：拖外圈旋转、拖中心十字移动整根骨骼，每次拖动撤销一步。播放位置不在关键帧上时，改动写在最近的整帧并自动加关键帧，数值标「插值」；标「整条偏移」的通道整条一起移动。',
+  );
+}
 function motionTools(ch) {
   let name = id.split('/')[0],
     keys = keysOf();
