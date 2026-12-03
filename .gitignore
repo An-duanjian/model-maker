@@ -5,3 +5,8 @@ battle_assets/toolbox-bridge/bin/
 tests/.output/
 /改模输出/
 /samples/
+
+# 文档、手册和其他非代码内容。deps/ 里第三方库自带的说明仍随库一起跟踪。
+*.md
+!deps/**/*.md
+/skills/
