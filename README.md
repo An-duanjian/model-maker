@@ -38,18 +38,3 @@ py -3.13 -B -X utf8 .\battle_assets\visual_studio.py --model '<角色工程>' --
 
 导入提案后先查看逐项差异和同取景对照，由你点击确认。当前白名单只允许部件显隐、单骨附件的调整或新增；不能执行任意脚本或写回原始动作和骨骼。提案绑定观察快照，草稿或会话变化后需要重新生成。确认的整批操作可一步撤销。协议和只读 Python CLI 示例见 [脚本与 Agent 指南](./battle_assets/model_agent_guide.txt)。
 
-## 开发与验证
-
-`battle_assets/` 为 Python 后端和 Web 编辑器，`analysis/spine_bridge/` 为资源转入／写回层，`tests/` 为回归测试。下面的集成测试需要自备 205420 角色／宝具样例；配套脚本也会按说明读取可选的回归数据。`FGO_SAMPLES` 指向样例目录，`CHROME` 指向 Chrome 或 Chromium 可执行文件，`PLAYWRIGHT_CORE` 指向已安装的 `playwright-core` 模块目录。每次集成测试应使用全新的输出名。
-
-```powershell
-node tests/edit_transaction_unit.cjs
-node tests/png_mesh_unit.cjs
-py -3.13 -B -X utf8 tests/studio_recolor_check.py '<角色样例工程>'
-py -3.13 -B -X utf8 tests/png_mesh_check.py battle_assets tests/.output/png-mesh-new
-py -3.13 -B -X utf8 tests/mesh_preview_check.py battle_assets tests/.output/mesh-new --model '<密集角色工程>'
-py -3.13 -B -X utf8 tests/preview_navigation_check.py battle_assets tests/.output/navigation-new
-py -3.13 -B -X utf8 tests/preflight_check.py battle_assets tests/.output/preflight-new
-py -3.13 -B -X utf8 tests/model_observe_check.py battle_assets tests/.output/observation-new
-py -3.13 -B -X utf8 tests/model_agent_check.py battle_assets tests/.output/agent-new
-```
