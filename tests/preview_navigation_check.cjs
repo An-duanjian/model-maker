@@ -116,7 +116,7 @@ const near = (a, b) => assert.ok(Math.abs(a - b) < 0.05, a + ' != ' + b);
     );
     assert.ok(match > unmoved, 'render stayed in place: ' + name);
   };
-  await page.goto(url + '#parts');
+  await page.goto(url + '?perf=1#parts');
   await page.waitForFunction(
     () => JSON.parse(document.querySelector('#view').dataset.viewport || '{}').camera,
   );
@@ -470,6 +470,56 @@ const near = (a, b) => assert.ok(Math.abs(a - b) < 0.05, a + ' != ' + b);
     await page.keyboard.press('Space');
     same(await page.locator('#play').textContent(), '暂停');
     await page.keyboard.press('Space');
+    await clean();
+  });
+  await check('bone-camera-only-does-not-redraw-timeline', async () => {
+    await chooseBone();
+    const counters = () =>
+      page.evaluate(() => {
+        const { curveDraws, sheetDraws, overviewDraws } = window.studioPerf;
+        return { curveDraws, sheetDraws, overviewDraws };
+      });
+    report.timeline = {};
+    for (const panel of ['curve', 'sheet']) {
+      await page.click('#' + panel + 'Mode');
+      await settle();
+      const before = await counters(),
+        camera = (await state()).camera;
+      await drag('#view');
+      shifted({ camera }, await state());
+      const p = await center('#view');
+      await page.mouse.move(p.x, p.y);
+      await page.mouse.wheel(0, -120);
+      await settle();
+      assert.ok((await state()).camera.s > camera.s);
+      await fit();
+      same(await counters(), before);
+      // A real time change must still redraw, even when coalesced with a camera update.
+      await page.evaluate(() => {
+        const time = document.querySelector('#time'),
+          view = document.querySelector('#view');
+        time.value = +time.value < +time.max / 2 ? time.max : '0';
+        time.dispatchEvent(new Event('input'));
+        const b = view.getBoundingClientRect();
+        view.dispatchEvent(
+          new WheelEvent('wheel', {
+            clientX: b.x + 30,
+            clientY: b.y + 30,
+            deltaY: -120,
+            cancelable: true,
+          }),
+        );
+      });
+      await settle();
+      const after = await counters(),
+        key = panel + 'Draws';
+      same(after[key] - before[key], 1);
+      assert.ok(after.overviewDraws > before.overviewDraws);
+      report.timeline[panel] = {
+        navigationRedraws: 0,
+        timeChangeRedraws: after[key] - before[key],
+      };
+    }
     await clean();
   });
   await check('unlocked-texture-left-paint-and-one-undo', async () => {

@@ -21,7 +21,9 @@
         ><button id="currentScene" title="在模型库选择当前形态的普通镜头或宝具演出">
           加载当前镜头</button
         ><button id="undo" title="Ctrl+Z">撤销</button><button id="redo" title="Ctrl+Y">重做</button
-        ><i></i><button id="save">保存草稿</button
+        ><i></i><button id="save">保存草稿</button><button id="preflight" disabled>导出预检</button
+        ><button id="observe" title="生成只读观察快照，审阅外部 Agent 提案" disabled>
+          脚本 / Agent</button
         ><button id="build" class="primary">导出候选包</button>
       </div>
     </header>
@@ -225,6 +227,47 @@
         ><button id="transferApply" class="primary" disabled>应用复制</button
         ><button id="transferClose">取消</button>
       </div>
+    </dialog>
+    <dialog id="agentDialog" aria-labelledby="agentTitle">
+      <h2 id="agentTitle">脚本 / Agent 协助建模</h2>
+      <p>
+        先下载只读快照，再自行交给支持 Python 或 JSON 的 Agent。编辑器不联网、不运行 Agent
+        代码，也不自动应用提案。
+      </p>
+      <div class="row">
+        <button id="downloadObservation" autofocus>下载观察快照</button>
+        <button id="agentPick" disabled>选择提案文件…</button>
+        <a href="agent-guide" target="_blank" rel="noopener">脚本用法与提案格式</a>
+        <input type="file" id="agentFile" accept=".json,application/json" hidden />
+      </div>
+      <p id="agentStatus" role="status"></p>
+      <div id="agentReview" hidden>
+        <h3>待确认的编辑</h3>
+        <p id="agentSummary"></p>
+        <p id="agentView"></p>
+        <div class="agentPair">
+          <figure>
+            <figcaption>修改前</figcaption>
+            <canvas id="agentBefore" width="480" height="480" aria-label="修改前模型"></canvas>
+          </figure>
+          <figure>
+            <figcaption>修改后</figcaption>
+            <canvas id="agentAfter" width="480" height="480" aria-label="修改后模型"></canvas>
+          </figure>
+        </div>
+        <ol id="agentChanges" aria-label="提案改动列表"></ol>
+      </div>
+      <div class="libraryActions">
+        <button id="agentClose">关闭 / 不应用</button>
+        <button id="agentApply" class="primary" disabled>确认应用到草稿</button>
+      </div>
+    </dialog>
+    <dialog id="preflightDialog" aria-labelledby="preflightTitle">
+      <div class="label">候选资源 · 只检查，不写入</div>
+      <h2 id="preflightTitle">导出预检</h2>
+      <p id="preflightSummary" role="status"></p>
+      <ul id="preflightIssues" aria-label="预检问题"></ul>
+      <div class="libraryActions"><button id="preflightClose" autofocus>关闭</button></div>
     </dialog>
     <dialog id="result">
       <div class="label">本地输出</div>

@@ -32,6 +32,10 @@ from studio_toolbox import Library
 from studio_planar import protect, usage, validate_skin, inherit_build
 from studio_masks import groups as mask_groups, build_masks
 from studio_marks import validate_marks, build_marks
+from studio_recolor import slots as recolor_slots, validate_recolors, build_recolors
+from studio_preflight import DraftChecks
+from studio_observation import packet as observation_packet
+from studio_proposals import preview as preview_proposal
 from studio_layers import (
     rig,
     remove_parts,
@@ -50,6 +54,9 @@ STATIC = {
     '': ('index.html', 'text/html; charset=utf-8'),
     'app.js': ('app.js', JS),
     'render.js': ('render.js', JS),
+    'edit_transaction.js': ('edit_transaction.js', JS),
+    'model_agent.js': ('model_agent.js', JS),
+    'agent-guide': ('../model_agent_guide.txt', 'text/plain; charset=utf-8'),
     'key_batch.js': ('key_batch.js', JS),
     'key_transfer.js': ('key_transfer.js', JS),
     'part_author.js': ('part_author.js', JS),
@@ -73,7 +80,7 @@ KEYS = (
     'masked',
 )
 # Draft sections that change the actor bundle (textures do too when their key starts with 'm').
-ACTOR_KEYS = ('keys', 'vertices', 'props', 'hidden', 'skins', 'marks', 'masked')
+ACTOR_KEYS = ('keys', 'vertices', 'props', 'hidden', 'skins', 'marks', 'masked', 'recolors')
 
 
 def jb(d):
@@ -216,13 +223,16 @@ class Studio:
         self.actor_actions = set()
         protect(self)
         self.mask_groups = mask_groups(self)
+        self.recolor_slots = recolor_slots(self)
         if self.np:
             self._read_np_sources()
-        self.clip_loops, self.clip_rates = {}, {}
+        self.clip_loops, self.clip_rates, self.clip_frames = {}, {}, {}
         for k, v in self.mapping['animations'].items():
             tree = self.actor.obj[int(v['pathID'])].read_typetree()
             self.clip_loops[k] = bool(tree['m_MuscleClip']['m_LoopTime'])
             self.clip_rates[k] = tree['m_SampleRate']
+            dense = tree['m_MuscleClip'].get('m_Clip', {}).get('data', {}).get('m_DenseClip', {})
+            self.clip_frames[k] = dense.get('m_FrameCount', 0)
         self.initial = self._starting_draft()
 
     def _texture_files(self):
@@ -357,6 +367,7 @@ class Studio:
             'globalTextureMasks': True,
             'partAuthoring': True,
             'clipLoops': self.clip_loops,
+            'clipFrames': self.clip_frames,
             'migration': self.migration,
             'cameraUsage': self.camera_usage,
             'lockedTextures': sorted(self.locked_tex),
@@ -415,147 +426,186 @@ class Studio:
             'channels': out,
         }
 
-    def validate(self, d):
-        """Raise unless d is a complete draft for this project that only makes allowed edits.
-        The checks run in a fixed order and the first failure is the message the user sees."""
+    def validate(self, d, check=None):
+        """Raise on the first problem, or report issues without ever saving or building."""
+        check = check or DraftChecks()
         if isinstance(d, dict) and 'masked' not in d:
             d = {'masked': {}, **d}
-        require(
-            type(d) == dict and d.keys() == set(KEYS) | {'project'} and d['project'] == self.fp,
-            'Wrong project fingerprint',
-        )
-        require(all(type(d[k]) == dict for k in KEYS), 'Invalid draft')
-        self._check_parts(d)
-        validate_marks(self, d)
+        with check.at('draft.project'):
+            require(
+                type(d) == dict
+                and d.keys() - {'recolors'} == set(KEYS) | {'project'}
+                and d['project'] == self.fp,
+                'Wrong project fingerprint',
+            )
+        with check.at('draft.structure'):
+            if check.issues:
+                return
+            require(all(type(d[k]) == dict for k in KEYS), 'Invalid draft')
+        if check.issues:
+            return
+        self._check_parts(d, check)
+        validate_recolors(self, d, check)
+        validate_marks(self, d, check)
         for k, p in d['props'].items():
-            valid_prop(k, p, self.bone_names)
-        self._check_camera_keys(d['cameraKeys'])
-        self._check_textures(d['textures'])
-        self._check_vertices(d['vertices'])
-        self._check_keys(d['keys'])
-        self._check_events(d['events'])
-        self._check_cameras(d['cameras'])
+            with check.at('prop.invalid', 'parts', k):
+                valid_prop(k, p, self.bone_names)
+        self._check_camera_keys(d['cameraKeys'], check)
+        self._check_textures(d['textures'], check)
+        self._check_vertices(d['vertices'], check)
+        self._check_keys(d['keys'], check)
+        self._check_events(d['events'], check)
+        self._check_cameras(d['cameras'], check)
 
-    def _check_parts(self, d):
+    def preflight(self, d):
+        check = DraftChecks(collect=True)
+        self.validate(d, check)
+        if not check.issues:
+            with check.at('draft.empty'):
+                require(any(d.get(k) for k in (*KEYS, 'recolors')), 'No edits to export')
+        return check.report()
+
+    def _check_parts(self, d, check):
         """Item limits, and the locks that keep non-planar parts and their atlases read-only."""
-        require(
-            all(i in self.by_part and b is True for i, b in d['hidden'].items()),
-            'Unknown hidden part',
-        )
-        require(len(d['props']) <= 48, 'At most 48 accessories')
-        require(not any(self.by_part[n]['lock'] for n in d['hidden']), '原始非平面部件只读')
-        require(
-            not self.locked_tex.intersection(d['textures']),
-            '共享锁定部件的原始图集只读；请用部件专属 PNG 替换',
-        )
-        require(len(d['skins']) <= 64, '单次最多替换 64 片')
+        for i, b in d['hidden'].items():
+            with check.at('part.hidden', 'parts', i):
+                require(i in self.by_part and b is True, 'Unknown hidden part')
+        with check.at('prop.limit'):
+            require(len(d['props']) <= 48, 'At most 48 accessories')
+        for i in d['hidden']:
+            with check.at('part.locked', 'parts', i):
+                require(i not in self.by_part or not self.by_part[i]['lock'], '原始非平面部件只读')
+        for i in sorted(self.locked_tex.intersection(d['textures'])):
+            with check.at('texture.locked', 'tex', i):
+                require(False, '共享锁定部件的原始图集只读；请用部件专属 PNG 替换')
+        with check.at('skin.limit'):
+            require(len(d['skins']) <= 64, '单次最多替换 64 片')
         for n, ed in d['skins'].items():
-            p = self.by_part[n]
-            validate_skin(p, ed)
-            require(
-                n not in d['hidden']
-                and not any(str(i) in d['vertices'].get(p['mesh'], {}) for i in p['ids']),
-                '同一片不能同时移除、逐点修改和继承替换',
-            )
+            with check.at('skin.invalid', 'parts', n):
+                p = self.by_part[n]
+                validate_skin(p, ed)
+                require(
+                    n not in d['hidden']
+                    and not any(str(i) in d['vertices'].get(p['mesh'], {}) for i in p['ids']),
+                    '同一片不能同时移除、逐点修改和继承替换',
+                )
         for mid, ed in d['vertices'].items():
-            require(not any(int(i) in self.locked_verts[mid] for i in ed), '此顶点归属非平面部件')
-        for channels in d['keys'].values():
-            require(
-                not any(k.split('/')[0] in self.locked_bones for k in channels),
-                '该骨骼驱动锁定部件',
-            )
-        require(
-            all(k in self.mask_groups and v is True for k, v in d['masked'].items()),
-            '未知的锁定部件贴图',
-        )
+            with check.at('mesh.invalid', 'mesh', mid):
+                for i in ed:
+                    with check.at('mesh.invalid', 'mesh', mid, vertex=i):
+                        is_locked = int(i) in self.locked_verts[mid]
+                        with check.at('mesh.locked', 'mesh', mid, vertex=i):
+                            require(not is_locked, '此顶点归属非平面部件')
+        for clip, channels in d['keys'].items():
+            with check.at('bone.invalid', clip=clip):
+                for k in channels:
+                    with check.at('bone.locked', 'bone', k, clip=clip):
+                        require(k.split('/')[0] not in self.locked_bones, '该骨骼驱动锁定部件')
+        for k, v in d['masked'].items():
+            with check.at('part.mask', 'parts', k, mask=True):
+                require(k in self.mask_groups and v is True, '未知的锁定部件贴图')
 
-    def _check_camera_keys(self, camera_keys):
+    def _check_camera_keys(self, camera_keys, check):
         for ci, ed in camera_keys.items():
-            row = self.sc[ci]
-            require(row['editable'] and isinstance(ed, dict), 'Not an editable camera curve')
-            for n, v in ed.items():
-                require(
-                    n.isdecimal()
-                    and str(int(n)) == n
-                    and int(n) < len(row['keys'])
-                    and row['keys'][int(n)]['key']
-                    and num(v)
-                    and (row['prop'] != 'fieldOfView' or 1 <= v <= 179),
-                    'Invalid linked camera key',
-                )
+            with check.at('shot.invalid', 'shot', ci):
+                row = self.sc[ci]
+                require(row['editable'] and isinstance(ed, dict), 'Not an editable camera curve')
+                for n, v in ed.items():
+                    with check.at('shot.invalid', 'shot', ci, key=n):
+                        require(
+                            n.isdecimal()
+                            and str(int(n)) == n
+                            and int(n) < len(row['keys'])
+                            and row['keys'][int(n)]['key']
+                            and num(v)
+                            and (row['prop'] != 'fieldOfView' or 1 <= v <= 179),
+                            'Invalid linked camera key',
+                        )
 
-    def _check_textures(self, textures):
+    def _check_textures(self, textures, check):
         for i, b in textures.items():
-            require(i in self.textures and isinstance(b, str), 'Unknown texture')
-            raw = base64.b64decode(b, validate=True)
-            with Image.open(io.BytesIO(raw)) as im:
-                require(im.format == 'PNG' and im.size == self.textures[i][1:], 'PNG size mismatch')
-                im.verify()
+            with check.at('texture.invalid', 'tex', i):
+                require(i in self.textures and isinstance(b, str), 'Unknown texture')
+                raw = base64.b64decode(b, validate=True)
+                with Image.open(io.BytesIO(raw)) as im:
+                    require(im.format == 'PNG' and im.size == self.textures[i][1:], 'PNG size mismatch')
+                    im.verify()
 
-    def _check_vertices(self, vertices):
+    def _check_vertices(self, vertices, check):
         for i, ed in vertices.items():
-            v = self.mesh[i]['positions']
-            require(type(ed) == dict, 'Invalid mesh edit')
-            for n, xyz in ed.items():
-                require(
-                    n.isdigit()
-                    and str(int(n)) == n
-                    and 0 <= int(n) < len(v)
-                    and type(xyz) == list
-                    and len(xyz) == 3
-                    and all(num(q) for q in xyz),
-                    'Invalid vertex',
-                )
+            with check.at('mesh.invalid', 'mesh', i):
+                v = self.mesh[i]['positions']
+                require(type(ed) == dict, 'Invalid mesh edit')
+                for n, xyz in ed.items():
+                    with check.at('mesh.invalid', 'mesh', i, vertex=n):
+                        require(
+                            n.isdigit()
+                            and str(int(n)) == n
+                            and 0 <= int(n) < len(v)
+                            and type(xyz) == list
+                            and len(xyz) == 3
+                            and all(num(q) for q in xyz),
+                            'Invalid vertex',
+                        )
 
-    def _check_keys(self, keys):
+    def _check_keys(self, keys, check):
         """Each channel edit is either {key number: value} on the original keys or a full key
         list (key_list), which only linear streamed and dense channels accept."""
         for clip, channels in keys.items():
-            for tok, ed in channels.items():
-                ch = self.mapping['animations'][clip]['channels'][tok]
-                ls, f, default = getkeys(self.doc, clip, tok)
-                require(ch['editable'] and len(ls) > 0, 'Channel is locked')
-                if type(ed) == list:
-                    require(
-                        not moves_as_whole(ch['storage'], ls),
-                        'This channel requires a constant offset',
-                    )
-                    key_list(ed, ls, self.clip_rates[clip])
-                    continue
-                require(
-                    type(ed) == dict
-                    and all(
-                        n.isdigit() and str(int(n)) == n and 0 <= int(n) < len(ls) and num(v)
-                        for n, v in ed.items()
-                    ),
-                    'Invalid bone key',
-                )
-                if moves_as_whole(ch['storage'], ls):
-                    dx = [
-                        ed.get(str(i), k.get(f, default)) - k.get(f, default)
-                        for i, k in enumerate(ls)
-                    ]
-                    require(max(dx) - min(dx) < 1e-4, 'This channel requires a constant offset')
+            with check.at('bone.invalid', clip=clip):
+                for tok, ed in channels.items():
+                    with check.at('bone.invalid', 'bone', tok, clip=clip):
+                        ch = self.mapping['animations'][clip]['channels'][tok]
+                        ls, f, default = getkeys(self.doc, clip, tok)
+                        require(ch['editable'] and len(ls) > 0, 'Channel is locked')
+                        if type(ed) == list:
+                            require(
+                                not moves_as_whole(ch['storage'], ls),
+                                'This channel requires a constant offset',
+                            )
+                            key_list(ed, ls, self.clip_rates[clip])
+                            continue
+                        require(type(ed) == dict, 'Invalid bone key')
+                        before = check.problem_count
+                        for n, v in ed.items():
+                            with check.at('bone.invalid', 'bone', tok, clip=clip, key=n):
+                                require(
+                                    n.isdigit() and str(int(n)) == n and 0 <= int(n) < len(ls) and num(v),
+                                    'Invalid bone key',
+                                )
+                        if check.problem_count != before:
+                            continue
+                        if moves_as_whole(ch['storage'], ls):
+                            dx = [
+                                ed.get(str(i), k.get(f, default)) - k.get(f, default)
+                                for i, k in enumerate(ls)
+                            ]
+                            require(max(dx) - min(dx) < 1e-4, 'This channel requires a constant offset')
 
-    def _check_events(self, events):
+    def _check_events(self, events, check):
         for i, fields in events.items():
-            event = self.npd['events'][i]
-            orig = event['fields']
-            require(fields.keys() <= orig.keys(), 'Unknown event field')
-            for k, v in fields.items():
-                require(
-                    (isinstance(orig[k], str) and isinstance(v, str) and len(v) < 256)
-                    or (not isinstance(orig[k], str) and num(v)),
-                    'Bad event value',
+            with check.at('event.invalid', 'np', i):
+                event = self.npd['events'][i]
+                orig = event['fields']
+                require(fields.keys() <= orig.keys(), 'Unknown event field')
+                before = check.problem_count
+                for k, v in fields.items():
+                    with check.at('event.invalid', 'np', i, field=k):
+                        require(
+                            (isinstance(orig[k], str) and isinstance(v, str) and len(v) < 256)
+                            or (not isinstance(orig[k], str) and num(v)),
+                            'Bad event value',
+                        )
+                if check.problem_count != before:
+                    continue
+                f = orig | fields
+                require(0 <= f['firetime'] <= self.npd['duration'], 'Event outside sequence')
+                if 'nearClipPlane' in f:
+                    require(0 < f['nearClipPlane'] < f['farClipPlane'], 'Invalid camera clipping')
+                # The NP build's own rules, so that a draft that saves also exports.
+                check_event_edit(
+                    event, f, self.npd['duration'], self.actor_actions, lambda: self.art_actions
                 )
-            f = orig | fields
-            require(0 <= f['firetime'] <= self.npd['duration'], 'Event outside sequence')
-            if 'nearClipPlane' in f:
-                require(0 < f['nearClipPlane'] < f['farClipPlane'], 'Invalid camera clipping')
-            # The NP build's own rules, so that a draft that saves also exports.
-            check_event_edit(
-                event, f, self.npd['duration'], self.actor_actions, lambda: self.art_actions
-            )
 
     @cached_property
     def art_actions(self):
@@ -564,15 +614,16 @@ class Studio:
         art = Bundle(self.np / 'source/art.bundle', 'art')
         return art_animations(clip_states(art), art)
 
-    def _check_cameras(self, cameras):
+    def _check_cameras(self, cameras, check):
         for i, v in cameras.items():
-            require(
-                i in self.npd['cameraPositions']
-                and isinstance(v, list)
-                and len(v) == 3
-                and all(num(q) for q in v),
-                'Bad camera position',
-            )
+            with check.at('camera.invalid', 'cam', i):
+                require(
+                    i in self.npd['cameraPositions']
+                    and isinstance(v, list)
+                    and len(v) == 3
+                    and all(num(q) for q in v),
+                    'Bad camera position',
+                )
 
     def save(self, d):
         self.validate(d)
@@ -585,7 +636,7 @@ class Studio:
     def build(self, d):
         d = {'masked': {}, **d}
         self.validate(d)
-        require(any(d[k] for k in KEYS), 'No edits to export')
+        require(any(d.get(k) for k in (*KEYS, 'recolors')), 'No edits to export')
         dest = self.output / (
             'build-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6]
         )
@@ -593,7 +644,7 @@ class Studio:
         work.mkdir(parents=True)
         files = {}
         tex = d['textures']
-        if any(i[0] == 'm' for i in tex) or any(d[k] for k in ACTOR_KEYS):
+        if any(i[0] == 'm' for i in tex) or any(d.get(k) for k in ACTOR_KEYS):
             files['actor'] = str(self._build_actor(d, dest, work))
         if any(i[0] == 'n' for i in tex) or d['events'] or d['cameras'] or d['cameraKeys']:
             files['np'] = self._build_np(d, dest, work)
@@ -622,7 +673,9 @@ class Studio:
         final = dest / 'Servants' / self.id
         final.parent.mkdir()
         before_mask = work / 'before-mask.bundle' if d['masked'] else final
-        before_marks = work / 'before-marks.bundle' if d['marks'] else before_mask
+        recolors = d.get('recolors', {})
+        before_colors = work / 'before-recolors.bundle' if recolors else before_mask
+        before_marks = work / 'before-marks.bundle' if d['marks'] else before_colors
         before_skins = work / 'before-inherit.bundle' if d['skins'] else before_marks
         src = self._rewrite_actor(d, dest, work, before_skins)
         if d['skins']:
@@ -630,8 +683,12 @@ class Studio:
             (dest / 'inherited-skins.validation.json').write_bytes(jb(report))
             src = before_marks
         if d['marks']:
-            report = build_marks(self, src, before_mask, d['marks'])
+            report = build_marks(self, src, before_colors, d['marks'])
             (dest / 'surface-marks.validation.json').write_bytes(jb(report))
+            src = before_colors
+        if recolors:
+            report = build_recolors(self, src, before_mask, recolors)
+            (dest / 'recolors.validation.json').write_bytes(jb(report))
             src = before_mask
         if d['masked']:
             report = build_masks(self, src, final, d['masked'])
@@ -714,11 +771,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def reply(self, data, typ='application/json; charset=utf-8', status=200, etag=None):
+    def reply(self, data, typ='application/json; charset=utf-8', status=200, etag=None, observation=None):
         data = data if isinstance(data, bytes) else jb(data)
         self.send_response(status)
         if etag:
             self.send_header('ETag', etag)
+        if observation:
+            self.send_header('X-Model-Observation', observation)
         self.send_header('Content-Type', typ)
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', 'no-store')
@@ -798,6 +857,9 @@ class Handler(BaseHTTPRequestHandler):
                 route
                 in (
                     'validate',
+                    'preflight',
+                    'observe',
+                    'proposal-preview',
                     'save',
                     'build',
                     'library-settings',
@@ -829,8 +891,20 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(result)
                 finally:
                     self.server.workbench_busy.release()
-            if route in ('validate', 'save', 'build') and app is None:
+            if route in ('validate', 'preflight', 'observe', 'proposal-preview', 'save', 'build') and app is None:
                 return self.reply({'error': '请先打开或导入模型'}, status=409)
+            if route == 'preflight':
+                return self.reply(app.preflight(d))
+            if route == 'observe':
+                if not app.busy.acquire(False):
+                    return self.reply({'error': '另一个保存、导出或观察正在运行'}, status=409)
+                try:
+                    sid, data = observation_packet(app, d, self.server.token)
+                finally:
+                    app.busy.release()
+                return self.reply(data, 'application/zip', observation=sid)
+            if route == 'proposal-preview':
+                return self.reply(preview_proposal(app, d, self.server.token))
             if route == 'validate':
                 app.validate(d)
                 return self.reply({'ok': True})
@@ -877,10 +951,11 @@ def seed_actor_draft(app, seed):
     old = read_json(Path(seed))
     new = app.empty()
     for k in ACTOR_KEYS:
-        new[k] = old.get(k, {})
+        if k in old or k in KEYS:
+            new[k] = old.get(k, {})
     new['textures'] = {k: v for k, v in old.get('textures', {}).items() if k.startswith('m')}
     app.validate(new)
-    if any(new[k] for k in KEYS):
+    if any(new.get(k) for k in (*KEYS, 'recolors')):
         try:
             with (app.output / 'draft.json').open('xb') as target:
                 target.write(jb(new))

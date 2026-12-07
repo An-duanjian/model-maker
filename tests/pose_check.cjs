@@ -703,7 +703,7 @@ async function test(group, name, fn, synthetic = false) {
         }),
       true,
     );
-    for (const kind of ['bone', 'clip', 'mode', 'pose'])
+    for (const kind of ['bone', 'clip', 'mode', 'pose', 'time', 'escape'])
       await test('A10', 'switch ' + kind + ' cancels active drag', () =>
         scene({}, async s => {
           await s.move(20, -12, { release: false });
@@ -719,6 +719,12 @@ async function test(group, name, fn, synthetic = false) {
             });
           if (kind === 'mode') await s.page.$eval('[data-mode="parts"]', e => e.click());
           if (kind === 'pose') await s.page.$eval('#poseMode', e => e.click());
+          if (kind === 'time')
+            await s.page.$eval('#time', e => {
+              e.value = String(+e.max - +e.value > +e.max / 2 ? +e.max : 0);
+              e.dispatchEvent(new Event('input'));
+            });
+          if (kind === 'escape') await s.page.keyboard.press('Escape');
           await s.settle();
           await s.page.mouse.up();
           await s.settle();

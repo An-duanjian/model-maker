@@ -94,7 +94,114 @@ export function skinned(pose, mat, deltas = {}) {
     return { xy: out, uv: p.uvs, tr: p.triangles, tex: p.tex };
   });
 }
-export function renderer(canvas) {
+// Keep only the active mesh: up to three settled planes and one live drag preview.
+// Draft edits are copy-on-write per mesh; the edit branch is its data version.
+export function meshPreviewCache(perf) {
+  let source, edits, topology, planes, live;
+  function project(mesh, plane, vertices, preview) {
+    if (mesh !== source) {
+      source = mesh;
+      topology = {
+        uv: new Float32Array(mesh.uv.flat()),
+        indices: mesh.triangles.flat(),
+        vertexCount: mesh.positions.length,
+      };
+      planes = new Map();
+      edits = vertices;
+      live = null;
+      if (perf) perf.meshTopologyBuilds++;
+    } else if (edits !== vertices) {
+      edits = vertices;
+      planes.clear();
+      live = null;
+    }
+    const a = 'XYZ'.indexOf(plane[0]),
+      b = 'XYZ'.indexOf(plane[1]);
+    let base = planes.get(plane);
+    if (!base) {
+      const xy = new Float32Array(topology.vertexCount * 2);
+      let l = Infinity,
+        r = -Infinity,
+        bottom = Infinity,
+        top = -Infinity;
+      mesh.positions.forEach((p, i) => {
+        const q = edits?.[i] ?? p;
+        xy[2 * i] = q[a];
+        xy[2 * i + 1] = q[b];
+        // Fit uses the original, unedited vertices, with their original precision.
+        if (Number.isFinite(p[a])) {
+          l = Math.min(l, p[a]);
+          r = Math.max(r, p[a]);
+        }
+        if (Number.isFinite(p[b])) {
+          bottom = Math.min(bottom, p[b]);
+          top = Math.max(top, p[b]);
+        }
+      });
+      base = {
+        xy,
+        topology,
+        tex: mesh.texture,
+        xs: l <= r ? [l, r] : [-1, 1],
+        ys: bottom <= top ? [bottom, top] : [-1, 1],
+      };
+      planes.set(plane, base);
+      if (perf) perf.meshProjectionBuilds++;
+    }
+    if (!preview) {
+      live = null;
+      return base;
+    }
+    const i = preview.vertex * 2,
+      x = Math.fround(preview.xyz[a]),
+      y = Math.fround(preview.xyz[b]);
+    if (base.xy[i] === x && base.xy[i + 1] === y) {
+      live = null;
+      return base;
+    }
+    if (live?.base !== base || live.i !== i || live.x !== x || live.y !== y) {
+      const xy = base.xy.slice();
+      xy[i] = x;
+      xy[i + 1] = y;
+      live = { base, i, x, y, part: { ...base, xy, wire: null } };
+      if (perf) perf.meshProjectionBuilds++;
+    }
+    return live.part;
+  }
+  function wirePath(part) {
+    if (part.wire) return part.wire;
+    const path = new Path2D(),
+      {
+        xy,
+        topology: { indices },
+      } = part;
+    for (let i = 0; i < indices.length; i += 3) {
+      const a = 2 * indices[i],
+        b = 2 * indices[i + 1],
+        c = 2 * indices[i + 2];
+      path.moveTo(xy[a], xy[a + 1]);
+      path.lineTo(xy[b], xy[b + 1]);
+      path.lineTo(xy[c], xy[c + 1]);
+      // Explicitly close each triangle; closePath on dense paths stalls Chromium.
+      path.lineTo(xy[a], xy[a + 1]);
+    }
+    if (perf) perf.meshWireBuilds++;
+    return (part.wire = path);
+  }
+  return { project, wirePath };
+}
+
+function expandPairs(values, indices) {
+  const out = new Float32Array(indices.length * 2);
+  for (let i = 0; i < indices.length; i++) {
+    const j = 2 * indices[i];
+    out[2 * i] = values[j];
+    out[2 * i + 1] = values[j + 1];
+  }
+  return out;
+}
+
+export function renderer(canvas, perf) {
   let g = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: true });
   if (!g) return null;
   function shader(type, s) {
@@ -133,13 +240,69 @@ export function renderer(canvas) {
     pm = g.getUniformLocation(prog, 'premul'),
     buf = g.createBuffer(),
     tex = new Map();
-  g.bindBuffer(g.ARRAY_BUFFER, buf);
-  for (let [i, off] of [
-    [p, 0],
-    [u, 8],
-  ]) {
-    g.enableVertexAttribArray(i);
-    g.vertexAttribPointer(i, 2, g.FLOAT, false, 16, off);
+  let meshBuffers,
+    meshLayout = true;
+  function dynamicLayout() {
+    if (!meshLayout) return;
+    g.bindBuffer(g.ARRAY_BUFFER, buf);
+    g.vertexAttribPointer(p, 2, g.FLOAT, false, 16, 0);
+    g.vertexAttribPointer(u, 2, g.FLOAT, false, 16, 8);
+    meshLayout = false;
+  }
+  g.enableVertexAttribArray(p);
+  g.enableVertexAttribArray(u);
+  dynamicLayout();
+  function drawMesh(part) {
+    const buffers = (meshBuffers ??= {
+      xy: g.createBuffer(),
+      uv: g.createBuffer(),
+      index: g.createBuffer(),
+    });
+    const { topology, xy } = part;
+    if (buffers.topology !== topology) {
+      const large = topology.vertexCount > 65536;
+      // Keep caching on WebGL 1 devices without uint indices, using expanded pairs there only.
+      const indexed = !large || g.getExtension('OES_element_index_uint');
+      buffers.type = indexed ? (large ? g.UNSIGNED_INT : g.UNSIGNED_SHORT) : null;
+      buffers.topology = topology;
+      buffers.positions = null;
+      g.bindBuffer(g.ARRAY_BUFFER, buffers.uv);
+      g.bufferData(
+        g.ARRAY_BUFFER,
+        indexed ? topology.uv : expandPairs(topology.uv, topology.indices),
+        g.STATIC_DRAW,
+      );
+      if (perf) perf.meshUVUploads++;
+      if (indexed) {
+        g.bindBuffer(g.ELEMENT_ARRAY_BUFFER, buffers.index);
+        g.bufferData(
+          g.ELEMENT_ARRAY_BUFFER,
+          large ? new Uint32Array(topology.indices) : new Uint16Array(topology.indices),
+          g.STATIC_DRAW,
+        );
+        if (perf) perf.meshIndexUploads++;
+      }
+    }
+    if (buffers.positions !== xy) {
+      g.bindBuffer(g.ARRAY_BUFFER, buffers.xy);
+      g.bufferData(
+        g.ARRAY_BUFFER,
+        buffers.type ? xy : expandPairs(xy, topology.indices),
+        g.DYNAMIC_DRAW,
+      );
+      buffers.positions = xy;
+      if (perf) perf.meshPositionUploads++;
+    }
+    if (!meshLayout) {
+      g.bindBuffer(g.ARRAY_BUFFER, buffers.xy);
+      g.vertexAttribPointer(p, 2, g.FLOAT, false, 0, 0);
+      g.bindBuffer(g.ARRAY_BUFFER, buffers.uv);
+      g.vertexAttribPointer(u, 2, g.FLOAT, false, 0, 0);
+      meshLayout = true;
+    }
+    if (buffers.type) g.drawElements(g.TRIANGLES, topology.indices.length, buffers.type, 0);
+    else g.drawArrays(g.TRIANGLES, 0, topology.indices.length);
+    if (perf) perf.meshGpuDraws++;
   }
   g.enable(g.BLEND);
   g.blendFuncSeparate(g.SRC_ALPHA, g.ONE_MINUS_SRC_ALPHA, g.ONE, g.ONE_MINUS_SRC_ALPHA);
@@ -178,6 +341,11 @@ export function renderer(canvas) {
         rec.img = img;
         rec.rev = img.rev;
       }
+      if (part.topology) {
+        drawMesh(part);
+        continue;
+      }
+      dynamicLayout();
       let n = part.tr.length * 4;
       if (scratch.length < n) scratch = new Float32Array(n);
       let j = 0;

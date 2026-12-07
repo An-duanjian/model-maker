@@ -33,6 +33,7 @@ def main():
     report = {'models': [], 'failures': []}
     sources = [
         code / 'studio-v4/app.js',
+        code / 'studio-v4/edit_transaction.js',
         code / 'studio-v4/render.js',
         HERE / 'mesh_preview_check.py',
         HERE / 'mesh_preview_check.cjs',

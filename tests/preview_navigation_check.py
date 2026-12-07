@@ -57,10 +57,11 @@ def main():
         summary['checks'] = report['checks']
         summary['environment'] = {'python': sys.version, **report.get('environment', {})}
         summary['pixels'] = report['pixels']
+        summary['timeline'] = report.get('timeline', {})
         summary['browserErrors'] = report['errors']
         assert ui.returncode == 0 and report.get('ok'), report.get('failure')
         assert not report['errors'], report['errors']
-        assert len(report['checks']) == 42, 'Missing navigation checks'
+        assert len(report['checks']) == 43, 'Missing navigation checks'
     except Exception:
         summary['failures'].append(traceback.format_exc())
     finally:

@@ -24,84 +24,88 @@ def apply(bind, p):
     return [sum(bind[f'e{r}{c}'] * p[c] for c in range(3)) + bind[f'e{r}3'] for r in range(3)]
 
 
-def validate_marks(st, d):
+def validate_marks(st, d, check):
     marks = d['marks']
-    require(len(marks) <= 8, '单次最多 8 个独立印记')
+    with check.at('mark.limit'):
+        require(len(marks) <= 8, '单次最多 8 个独立印记')
     for k, v in marks.items():
-        require(
-            re.fullmatch(r'mark_[a-z0-9_]{1,40}', k)
-            and v.get('effect', 'scale') in ('scale', 'opacity', 'static')
-            and v.get('scope', 'single') in ('single', 'all')
-            and set(v) - {'effect', 'scope'}
-            == {
-                'label',
-                'source',
-                'over',
-                'png',
-                'uv',
-                'triangle',
-                'bary',
-                'clip',
-                'cycles',
-                'amplitude',
-            },
-            '印记格式不匹配',
-        )
-        p = st.by_part[v['source']]
-        require(p['inherit'] and not p['lock'], '印记必须绑定可编辑平面部件')
-        front = st.by_part[v['over']]
-        require(
-            front['mesh'] == p['mesh']
-            and st.mapping['attachments'][front['name']]['rendererID']
-            == st.mapping['attachments'][p['name']]['rendererID']
-            and st.pose_data['parts'].index(front) >= st.pose_data['parts'].index(p),
-            '遮挡参考必须是同一渲染器上的前层',
-        )
-        require(
-            v['source'] not in d['hidden']
-            and v['source'] not in d['skins']
-            and not any(str(i) in d['vertices'].get(p['mesh'], {}) for i in p['ids']),
-            '印记底片被移除或改变形状：请先移除印记再重新定位',
-        )
-        require(
-            isinstance(v['label'], str)
-            and 0 < len(v['label']) <= 96
-            and v['clip'] in st.mapping['animations'],
-            '印记名称或动作无效',
-        )
-        require(
-            type(v['cycles']) is int
-            and 1 <= v['cycles'] <= 8
-            and type(v['amplitude']) in (int, float)
-            and 0 <= v['amplitude'] <= (1 if v.get('effect') == 'opacity' else 0.5),
-            '透明度峰值限 0–100%，缩放限 0–50%，每段 1–8 次',
-        )
-        require(
-            type(v['triangle']) is int and 0 <= 3 * v['triangle'] < len(p['triangles']),
-            '印记中心不在网格内',
-        )
-        require(
-            len(v['bary']) == 3
-            and all(type(n) in (int, float) and 0 <= n <= 1 for n in v['bary'])
-            and abs(sum(v['bary']) - 1) < 1e-5,
-            '印记中心权重错误',
-        )
-        require(
-            len(v['uv']) == 2 * len(p['ids'])
-            and all(type(n) in (int, float) and abs(n) < 2048 for n in v['uv']),
-            '印记投影不匹配',
-        )
-        with Image.open(io.BytesIO(base64.b64decode(v['png'], validate=True))) as im:
+        with check.at('mark.invalid', 'parts', k):
             require(
-                im.format == 'PNG' and min(im.size) >= 4 and max(im.size) <= 2048,
-                '需要透明边界的 PNG（4–2048 像素）',
+                re.fullmatch(r'mark_[a-z0-9_]{1,40}', k)
+                and v.get('effect', 'scale') in ('scale', 'opacity', 'static')
+                and v.get('scope', 'single') in ('single', 'all')
+                and v.get('timing', 'tempo') in ('tempo', 'fit')
+                and (v.get('timing') != 'fit' or v.get('effect') == 'opacity')
+                and set(v) - {'effect', 'scope', 'timing'}
+                == {
+                    'label',
+                    'source',
+                    'over',
+                    'png',
+                    'uv',
+                    'triangle',
+                    'bary',
+                    'clip',
+                    'cycles',
+                    'amplitude',
+                },
+                '印记格式不匹配',
             )
-            a = im.convert('RGBA').getchannel('A')
-            box = a.getbbox()
+            p = st.by_part[v['source']]
+            require(p['inherit'] and not p['lock'], '印记必须绑定可编辑平面部件')
+            front = st.by_part[v['over']]
             require(
-                box and box[0] > 0 and box[1] > 0 and box[2] < im.width and box[3] < im.height,
-                '印记的四边至少需留 1 像素透明边界',
+                front['mesh'] == p['mesh']
+                and st.mapping['attachments'][front['name']]['rendererID']
+                == st.mapping['attachments'][p['name']]['rendererID']
+                and st.pose_data['parts'].index(front) >= st.pose_data['parts'].index(p),
+                '遮挡参考必须是同一渲染器上的前层',
             )
+            require(
+                v['source'] not in d['hidden']
+                and v['source'] not in d['skins']
+                and not any(str(i) in d['vertices'].get(p['mesh'], {}) for i in p['ids']),
+                '印记底片被移除或改变形状：请先移除印记再重新定位',
+            )
+            require(
+                isinstance(v['label'], str)
+                and 0 < len(v['label']) <= 96
+                and v['clip'] in st.mapping['animations'],
+                '印记名称或动作无效',
+            )
+            require(
+                type(v['cycles']) is int
+                and 1 <= v['cycles'] <= 8
+                and type(v['amplitude']) in (int, float)
+                and 0 <= v['amplitude'] <= (1 if v.get('effect') == 'opacity' else 0.5),
+                '透明度峰值限 0–100%，缩放限 0–50%，每段 1–8 次',
+            )
+            require(
+                type(v['triangle']) is int and 0 <= 3 * v['triangle'] < len(p['triangles']),
+                '印记中心不在网格内',
+            )
+            require(
+                len(v['bary']) == 3
+                and all(type(n) in (int, float) and 0 <= n <= 1 for n in v['bary'])
+                and abs(sum(v['bary']) - 1) < 1e-5,
+                '印记中心权重错误',
+            )
+            require(
+                len(v['uv']) == 2 * len(p['ids'])
+                and all(type(n) in (int, float) and abs(n) < 2048 for n in v['uv']),
+                '印记投影不匹配',
+            )
+            with Image.open(io.BytesIO(base64.b64decode(v['png'], validate=True))) as im:
+                require(
+                    im.format == 'PNG' and min(im.size) >= 4 and max(im.size) <= 2048,
+                    '需要透明边界的 PNG（4–2048 像素）',
+                )
+                a = im.convert('RGBA').getchannel('A')
+                box = a.getbbox()
+                require(
+                    box and box[0] > 0 and box[1] > 0 and box[2] < im.width and box[3] < im.height,
+                    '印记的四边至少需留 1 像素透明边界',
+                )
 
 
 def add_pulses(tree, specs):
@@ -319,6 +323,11 @@ def pulse_cycles(st, v, mode):
             cycles *= animations[target]['duration'] / reference
             if st.clip_loops[target]:
                 cycles = max(1, math.floor(cycles + 0.5))
+        if v.get('timing') == 'fit':
+            # Two stored samples can describe a rise, not a full rise and fall.
+            cycles = (
+                0.5 if st.clip_frames[target] == 2 and not st.clip_loops[target] else max(1, cycles)
+            )
         out[target] = cycles
     return out
 

@@ -130,6 +130,7 @@ def main():
         summary['source'] = fixture['source']
         evidence_files = [
             a.code / 'studio-v4/app.js',
+            a.code / 'studio-v4/edit_transaction.js',
             HERE / 'pose_check.py',
             HERE / 'pose_check.cjs',
             HERE / 'animation_assertions.py',

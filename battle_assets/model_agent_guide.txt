@@ -1,0 +1,44 @@
+Model Maker：只读脚本与 Agent 协助建模（v1）
+
+1. 在部件／骨骼页选动作并停在想观察的一帧，点击顶部「脚本 / Agent」→「下载观察快照」。
+   该 ZIP 含未保存的草稿效果、编辑器正交预览、部件缩略图、骨骼与动作轨道、对象的可写规则。
+   下载不会保存草稿或导出 Unity 包。从没有角色动作取景的页面打开时截取当前角色动作的第 0 秒。
+2. 仅把 ZIP 和本说明（或 model_observe.py）给你选择的本地脚本／AI。不要交出编辑器 URL 或原始工程。
+   ZIP 不含写入凭据、Unity 源包或整张图集；含角色美术，是否提供给外部服务由你决定。
+3. 在原编辑页、不改草稿的前提下，导入 Agent 返回的提案 JSON，看同取景的前后对照和逐项列表。
+   点击「确认应用到草稿」才发布，整份提案可一步撤销；不会自动保存或导出。刷新、编辑（即便撤销）
+   或生成另一份快照后，需要让 Agent 用新快照重做。只读 ZIP 本身仍可离线分析。
+
+Python 3.10+，只读 API／CLI 仅用标准库。示例（把路径换成你保存的文件）：
+  py -X utf8 model_observe.py model-205420-observation.zip info
+  py -X utf8 model_observe.py model-205420-observation.zip frame new-view.png
+  py -X utf8 model_observe.py model-205420-observation.zip thumbnail PART_ID new-part.png
+  py -X utf8 model_observe.py model-205420-observation.zip action wait
+  py -X utf8 model_observe.py model-205420-observation.zip sample wait 0.1 --bone BONE_ID
+  py -X utf8 model_observe.py model-205420-observation.zip plan operations.json new-proposal.json --summary "加挂饰并调整偏移"
+  在 Python 中使用 from model_observe import Observation，然后读取 .model/.parts/.clips，或调用
+  .frame()、.thumbnail(id)、.action(id)、.sample(id, seconds, bone=None)、.proposal(summary, operations)。
+  动作 tracks 是应用草稿后的投影预览轨道，channels 是底层写回约束及原始关键帧；不是 Unity 实机采样。
+  采样返回 local/world 矩阵 [a,b,c,d,x,y]，坐标映射 (u,v) → (a*u+b*v+x,c*u+d*v+y)，Y 向上。
+
+给外部 Agent 的任务指令示例：
+  读取我提供的 Model Maker 观察 ZIP。先看 view.png、相关部件缩略图和 model.json；如需选挂点，
+  比较停靠动作和待验动作的骨骼采样。围绕我的美术目标生成一份尽可能小的提案，不要猜测对象 ID，
+  不要改变只读对象。说明改动原因和我应检查什么。只返回提案 JSON；不要请求编辑器 URL、保存或导出权限。
+
+JSON 协议（可用 Python CLI plan 加好外层；也可自己生成）：
+  {"schema":"model-maker.proposal/v1","project":"复制 model.json 的 project",
+   "snapshot":"复制 model.json 的 snapshot","summary":"理由和待检查处","operations":[...]}
+
+operations 支持 1–12 项，每个既有对象最多一项。当前只支持：
+  {"op":"part.visibility","part":"原始部件 ID","hidden":true}
+    canHide 应为 true。false 恢复被隐藏的部件；不会清除独立的全动作贴图遮罩。
+  {"op":"attachment.edit","part":"已新增的附件 ID","set":{"x":12,"angle":-8}}
+    set 可用 label、bone、x、y、angle、scale、depth；不会改原始多骨网格。若改 bone，变换按新骨的本地坐标，
+    不会自动保持世界位置；需要时用 sample 计算新偏移。
+  {"op":"attachment.add","label":"银色挂饰","bone":"真实骨骼 ID","png":"PNG 文件字节的 Base64","scale":0.6}
+    可选 x、y、angle、scale、depth，默认 0、0、0、1、-0.01。x/y 在编辑器的骨骼本地像素单位；角度为度，
+    深度为 Unity 单位。PNG 最大 2048 × 2048，保留透明背景；编辑器生成 Alpha 网格，原图宽度为 40 本地单位。
+    单份最多新增 4 个 PNG；每个 Base64 不超过 8 MB，JSON 文件总上限 20 MB。只接受原始 Base64，不接受 URL。
+
+不支持自动运行脚本、解锁原件、重拓扑原始多骨网格、动作写回提案或无人确认的批量发布。

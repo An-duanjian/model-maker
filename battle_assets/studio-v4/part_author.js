@@ -170,7 +170,7 @@ export function openAuthor(env) {
  <div id="auSurface"><label>蒙皮底片<select id="auSource"></select></label><label>覆盖参考层（图案画在它前面）<select id="auOver"></select></label>
  <label>图案定位<select id="auAlign"><option value="free">自由定位 · 点击设置中心</option><option value="fit">贴合整张底片模板</option></select></label>
  <div id="auProject" class="au-pair"><label>图案宽 / 底片宽 %<input id="auWidth" type="number" min="0.1" max="2000" step="any" value="30"></label><label>顺时针旋转 / °<input id="auTurn" type="number" value="0" step="any"></label></div></div>
- <div id="auShape"><label>附件网格<select id="auMesh"><option value="keep">保留素材网格 / PNG 矩形</option><option value="auto">自动沿 PNG 轮廓建网格</option><option value="outline">自绘轮廓 · 点击素材加点</option></select></label><div id="auTrace" hidden><div class="au-pair"><label>透明度阈值（1–255）<input id="auThreshold" type="number" min="1" max="255" step="1" value="8"></label><label>轮廓精度<select id="auDetail"><option value="normal">标准 · 平滑边缘</option><option value="exact">精确 · 逐像素</option><option value="coarse">简化 · 4 像素采样</option></select></label></div><small id="auTraceInfo" role="status"></small><button id="auToManual" type="button" disabled>转成手绘轮廓微调</button></div><label>素材点选工具<select id="auTool"><option value="none">查看</option><option value="pivot">设置旋转挂点</option><option value="vertex">添加轮廓点</option><option value="move">拖动轮廓点</option></select></label><div class="row"><button id="auPop">撤掉末点</button><button id="auResetPivot">还原挂点</button></div></div>
+ <div id="auShape"><label>附件网格<select id="auMesh"><option value="keep">保留素材网格 / PNG 矩形</option><option value="auto">自动沿 PNG 轮廓建网格</option><option value="outline">自绘轮廓 · 点击素材加点</option></select></label><div id="auTrace" hidden><div class="au-pair"><label>透明度阈值（1–255）<input id="auThreshold" type="number" min="1" max="255" step="1" value="8"></label><label>轮廓精度<select id="auDetail"><option value="adaptive">自适应 · 保留细节</option><option value="normal">标准 · 平滑边缘</option><option value="exact">精确 · 逐像素</option><option value="coarse">简化 · 4 像素采样</option></select></label></div><small id="auTraceInfo" role="status"></small><button id="auToManual" type="button" disabled>转成手绘轮廓微调</button></div><label>素材点选工具<select id="auTool"><option value="none">查看</option><option value="pivot">设置旋转挂点</option><option value="vertex">添加轮廓点</option><option value="move">拖动轮廓点</option></select></label><div class="row"><button id="auPop">撤掉末点</button><button id="auResetPivot">还原挂点</button></div></div>
  <button id="auPick">在角色上点选位置…</button></section>
  <section><div id="auFitting" hidden><div class="au-fit-head"><strong>角色试装</strong><small id="auFrameLabel"></small></div>
  <label>参照部件（不改变挂接骨骼）<select id="auRef"></select></label>
@@ -392,6 +392,7 @@ export function openAuthor(env) {
         traceError ||
         (traced
           ? `${traced.uv.length / 2} 个顶点 · ${traced.tr.length / 3} 个三角面。` +
+            ($('Detail').value === 'adaptive' ? ' 保留阈值以上的像素中心和镂空。' : '') +
             (traced.full ? ' 所有像素均达到阈值，轮廓为矩形。' : '') +
             (traced.manual ? '' : ' 多轮廓、孔洞或复杂边界保留自动网格，不转成单圈手绘。')
           : bitmap
@@ -847,6 +848,7 @@ export function openAuthor(env) {
           triangle: hit.triangle,
           bary: hit.bary,
           effect,
+          ...(effect === 'opacity' && old?.timing ? { timing: old.timing } : {}),
           scope: $('Scope').value,
           clip: $('Clip').value,
           cycles: effect === 'static' ? 1 : num('Cycles'),
@@ -1147,6 +1149,134 @@ function createFitting($, env, image, readProp) {
   };
 }
 
+const meshLimitMessage = '轮廓过于复杂。请选「简化」、提高透明度阈值或清除素材里的散点。';
+class ContourLimit extends Error {}
+function pushBand(quads, a, b) {
+  if (!a || a.y === b.y) return;
+  if (quads.length >= 24576) throw new ContourLimit(meshLimitMessage);
+  quads.push([a.y, a.l, a.r, b.y, b.l, b.r]);
+}
+
+// Follow runs independently: a hole splitting one run must not cut an unrelated
+// strand. Only a one-to-one continuation with small edge shifts can be smoothed.
+function adaptiveBands(alpha, w, h, threshold, transpose) {
+  const width = transpose ? h : w,
+    height = transpose ? w : h;
+  const stride = transpose ? w : 1,
+    rowStride = transpose ? 1 : w;
+  const quads = [];
+  let prev = [],
+    ink = 0;
+  for (let row = 0; row <= height; row++) {
+    const next = [],
+      y = 2 * row;
+    if (row < height) {
+      const off = row * rowStride;
+      let l = -1;
+      for (let x = 0; x < width; x++) {
+        if (alpha[off + x * stride] >= threshold) {
+          if (l < 0) l = x;
+        } else if (l >= 0) {
+          next.push({ l, r: x, overlaps: 0 });
+          ink += x - l;
+          l = -1;
+        }
+      }
+      if (l >= 0) {
+        next.push({ l, r: width, overlaps: 0 });
+        ink += width - l;
+      }
+    }
+    // Positive overlap, not mere corner contact, is the raster connectivity rule.
+    for (let i = 0, j = 0; i < prev.length && j < next.length;) {
+      const a = prev[i],
+        b = next[j];
+      if (a.l < b.r && b.l < a.r) {
+        a.overlaps++;
+        b.overlaps++;
+        b.mate = a;
+      }
+      if (a.r <= b.r) i++;
+      if (b.r <= a.r) j++;
+    }
+    for (const b of next) {
+      const a = b.mate;
+      if (
+        b.overlaps === 1 &&
+        a.overlaps === 1 &&
+        Math.abs(a.l - b.l) <= 1 &&
+        Math.abs(a.r - b.r) <= 1
+      ) {
+        b.band = a.band;
+        a.band = null;
+        sample(b.band, { y, l: (a.l + b.l) / 2, r: (a.r + b.r) / 2 });
+      } else {
+        b.band = begin({ y, l: b.l, r: b.r });
+      }
+      // Do not keep references to the history of previous runs.
+      b.mate = null;
+      b.overlaps = 0;
+      sample(b.band, { y: y + 1, l: b.l, r: b.r });
+    }
+    for (const a of prev) {
+      if (!a.band) continue;
+      sample(a.band, { y, l: a.l, r: a.r });
+      pushBand(quads, a.band.start, a.band.last);
+    }
+    prev = next;
+  }
+  return { quads, ink };
+
+  function begin(p) {
+    return { start: p, last: p, loL: -Infinity, hiL: Infinity, loR: -Infinity, hiR: Infinity };
+  }
+  function sample(band, p) {
+    // Pixel centers sit 0.5 px from a run edge. At a seam each edge moved at
+    // most 0.5 px, leaving at least 0.5 px between adjacent runs (two linked
+    // neighbors use their average gap). Error < 0.25 on both sides preserves
+    // order at every seam and center, and therefore in between them too.
+    const tol = 0.24;
+    let dy = p.y - band.start.y;
+    let dl = p.l - band.start.l,
+      dr = p.r - band.start.r;
+    if (dl < band.loL * dy || dl > band.hiL * dy || dr < band.loR * dy || dr > band.hiR * dy) {
+      pushBand(quads, band.start, band.last);
+      Object.assign(band, begin(band.last));
+      dy = p.y - band.start.y;
+      dl = p.l - band.start.l;
+      dr = p.r - band.start.r;
+    }
+    band.loL = Math.max(band.loL, (dl - tol) / dy);
+    band.hiL = Math.min(band.hiL, (dl + tol) / dy);
+    band.loR = Math.max(band.loR, (dr - tol) / dy);
+    band.hiR = Math.min(band.hiR, (dr + tol) / dy);
+    band.last = p;
+  }
+}
+
+function adaptiveContour(alpha, w, h, threshold) {
+  let best;
+  // Thin horizontal and vertical details have the same opportunity to merge.
+  // Pick the cheaper whole mesh; trying the other axis also recovers a budget hit.
+  for (const transpose of [false, true]) {
+    try {
+      const { quads, ink } = adaptiveBands(alpha, w, h, threshold, transpose);
+      const mesh = tessellateBands(quads, ink, w, h, 1, transpose);
+      if (
+        !best ||
+        mesh.tr.length < best.tr.length ||
+        (mesh.tr.length === best.tr.length && mesh.uv.length < best.uv.length)
+      )
+        best = mesh;
+      if (best.tr.length === 6 && best.uv.length === 8) break;
+    } catch (e) {
+      if (!(e instanceof ContourLimit)) throw e;
+    }
+  }
+  if (!best) throw new ContourLimit(meshLimitMessage);
+  return best;
+}
+
 // Tessellate thresholded alpha runs, not their convex hull. A band may have
 // several spans (islands/holes). End the band before any split, merge or jump.
 // Within a band all edges simplify at the same Y: ordered spans cannot cross.
@@ -1161,36 +1291,24 @@ export function alphaContourMesh(alpha, w, h, threshold = 8, detail = 'normal') 
     !Number.isInteger(threshold) ||
     threshold < 1 ||
     threshold > 255 ||
-    !['exact', 'normal', 'coarse'].includes(detail)
+    !['adaptive', 'exact', 'normal', 'coarse'].includes(detail)
   )
     throw Error('无效的描边参数');
+  if (detail === 'adaptive') return adaptiveContour(alpha, w, h, threshold);
   const step = detail === 'coarse' ? 4 : 1,
     exact = detail === 'exact',
     gw = Math.ceil(w / step),
     gh = Math.ceil(h / step),
     tol = exact ? 0 : 0.75;
-  const limit = () => {
-    throw Error('轮廓过于复杂。请选「简化」、提高透明度阈值或清除素材里的散点。');
-  };
-  const quads = [],
-    levels = new Map();
+  const quads = [];
   let start = null,
     last = null,
     lo = [],
     hi = [];
   function emit(a, b) {
     if (!a || !b || a.y === b.y) return;
-    for (let i = 0; i < a.x.length; i += 2) {
-      if (quads.length >= 24576) limit();
-      quads.push([a.y, a.x[i], a.x[i + 1], b.y, b.x[i], b.x[i + 1]]);
-      for (const p of [a, b]) {
-        if (!levels.has(p.y)) levels.set(p.y, new Set());
-        levels
-          .get(p.y)
-          .add(p.x[i])
-          .add(p.x[i + 1]);
-      }
-    }
+    for (let i = 0; i < a.x.length; i += 2)
+      pushBand(quads, { y: a.y, l: a.x[i], r: a.x[i + 1] }, { y: b.y, l: b.x[i], r: b.x[i + 1] });
   }
   function begin(p) {
     start = last = p;
@@ -1271,7 +1389,21 @@ export function alphaContourMesh(alpha, w, h, threshold = 8, detail = 'normal') 
     if (!exact && xs.length) add(2 * y + 1, xs);
     prev = xs;
   }
+  return tessellateBands(quads, ink, w, h, step, false);
+}
+
+function tessellateBands(quads, ink, w, h, step, transpose) {
   if (!quads.length) throw Error('阈值下没有可见像素，请降低阈值或更换 PNG。');
+  const width = transpose ? h : w,
+    height = transpose ? w : h,
+    gw = Math.ceil(width / step);
+  const levels = new Map();
+  for (const [y, l, r, Y, L, R] of quads) {
+    if (!levels.has(y)) levels.set(y, new Set());
+    if (!levels.has(Y)) levels.set(Y, new Set());
+    levels.get(y).add(l).add(r);
+    levels.get(Y).add(L).add(R);
+  }
   const uv = [],
     xy = [],
     tr = [],
@@ -1288,11 +1420,14 @@ export function alphaContourMesh(alpha, w, h, threshold = 8, detail = 'normal') 
     const k = y * (gw + 1) + x;
     if (grid.has(k)) return grid.get(k);
     const i = uv.length / 2;
-    if (i >= 32768) limit();
+    if (i >= 32768) throw new ContourLimit(meshLimitMessage);
     grid.set(k, i);
-    const u = Math.min(w, x * step) / w,
-      py = (Math.min(h, Math.floor(y / 2) * step) + Math.min(h, Math.ceil(y / 2) * step)) / 2,
-      v = py / h;
+    const across = Math.min(width, x * step) / width,
+      py =
+        (Math.min(height, Math.floor(y / 2) * step) + Math.min(height, Math.ceil(y / 2) * step)) /
+        2,
+      along = py / height,
+      [u, v] = transpose ? [along, across] : [across, along];
     uv.push(u, v);
     xy.push((u - 0.5) * 40, ((0.5 - v) * 40 * h) / w);
     return i;
@@ -1311,6 +1446,7 @@ export function alphaContourMesh(alpha, w, h, threshold = 8, detail = 'normal') 
     return out;
   }
   function face(a, b, c) {
+    if (transpose) [b, c] = [c, b];
     tr.push(a, b, c);
     for (const [i, j] of [
       [a, b],

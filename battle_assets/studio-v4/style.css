@@ -1307,3 +1307,57 @@ main.bone-layout {
   outline: 2px solid #62b6aa;
   outline-offset: -2px;
 }
+
+#preflightDialog {
+  width: min(650px, calc(100vw - 24px));
+  box-sizing: border-box;
+  max-height: calc(100vh - 28px);
+}
+#preflightIssues {
+  max-height: min(52vh, 480px);
+  overflow: auto;
+  padding: 0;
+  list-style: none;
+}
+#preflightIssues li {
+  border-top: 1px solid var(--line, #c4d4d7);
+  padding: 9px 0;
+  overflow-wrap: anywhere;
+}
+#preflightIssues p {
+  margin: 4px 0;
+}
+
+#agentDialog {
+  width: min(720px, 92vw);
+  max-height: 88vh;
+  overflow: auto;
+}
+#agentReview[hidden] {
+  display: none;
+}
+.agentPair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.agentPair figure {
+  margin: 0;
+  min-width: 0;
+}
+.agentPair canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: 4px;
+  border: 1px solid #3a4657;
+  background: #171e2a;
+}
+#agentChanges {
+  padding-inline-start: 1.5em;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+#agentDialog .libraryActions {
+  flex-wrap: wrap;
+}

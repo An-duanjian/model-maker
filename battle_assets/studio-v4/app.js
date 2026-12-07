@@ -1,4 +1,5 @@
-import { renderer, bonesAt, skinned, clamp, sample } from './render.js';
+import { beginEdit } from './edit_transaction.js';
+import { renderer, bonesAt, skinned, clamp, sample, meshPreviewCache } from './render.js';
 import { sameKeys, valueKeys, shiftKeys, smoothKeys, pasteKeys } from './key_batch.js';
 import { mirrorCandidates, planTransfer, transferSample } from './key_transfer.js';
 const $ = id => document.getElementById(id),
@@ -29,9 +30,27 @@ const view = $('view'),
   g = view.getContext('2d'),
   wc = $('gl'),
   filmCanvas = $('film');
+// Local diagnostics are opt-in; no counters are installed on ordinary editor pages.
+const perf =
+  new URLSearchParams(location.search).get('perf') === '1'
+    ? (window.studioPerf = {
+        meshFrames: 0,
+        meshTopologyBuilds: 0,
+        meshProjectionBuilds: 0,
+        meshWireBuilds: 0,
+        meshUVUploads: 0,
+        meshIndexUploads: 0,
+        meshPositionUploads: 0,
+        meshGpuDraws: 0,
+        curveDraws: 0,
+        sheetDraws: 0,
+        overviewDraws: 0,
+      })
+    : null;
+const previewMesh = meshPreviewCache(perf);
 let gpu;
 try {
-  gpu = renderer(wc);
+  gpu = renderer(wc, perf);
 } catch (e) {
   console.warn(e);
 }
@@ -91,20 +110,27 @@ let I,
   curvePts = [],
   curveGeom = null,
   opBusy = false,
-  rev = 0;
+  rev = 0,
+  draftRevision = 0;
 let gizmo = null,
   poseHandle = null,
   hover = null,
   meshPreviewDelta = {},
   lastVerts = null;
-let nextFrame = 0;
-const drawSoon = () => {
+let nextFrame = 0,
+  timelineDirty = false;
+function scheduleDraw(updateTimeline) {
+  timelineDirty ||= updateTimeline;
   if (!nextFrame)
     nextFrame = requestAnimationFrame(() => {
       nextFrame = 0;
-      draw();
+      const redrawTimeline = timelineDirty;
+      timelineDirty = false;
+      draw(redrawTimeline);
     });
-};
+}
+const drawSoon = () => scheduleDraw(true),
+  drawViewSoon = () => scheduleDraw(false);
 const fr = v => Number(Number(v).toFixed(5)),
   hex = i => i.replace(/^USFGO/, '').replace(/Event$/, '');
 const error = e => set('status', '未完成：' + e.message);
@@ -157,7 +183,9 @@ function point(e, cv = view) {
 const map = (x, y) => [cam.x + cam.s * x, cam.y - cam.s * y],
   unmap = (x, y) => [(x - cam.x) / cam.s, (cam.y - y) / cam.s];
 function setClock(v) {
-  t = clamp(v, 0, Number($('time').max) || 1);
+  const next = clamp(v, 0, Number($('time').max) || 1);
+  if (gesture?.op === 'pose' && next !== t) endViewInput(null, true);
+  t = next;
   $('time').value = t;
   set('timecode', t.toFixed(mode === 'bone' ? 3 : 2) + ' s');
   if (mode === 'bone') revealClock();
@@ -440,6 +468,7 @@ function drawSheet() {
   sheet.style.height = 24 + Math.max(1, rows.length) * rowHeight + 'px';
   const [w, h, dpr] = sizeCanvas(sheet);
   if (!w || !h) return;
+  if (perf) perf.sheetDraws++;
   const ctx = sheet.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
@@ -825,11 +854,14 @@ function badges() {
     'skins',
     'marks',
     'masked',
+    'recolors',
   ].some(k => Object.keys(D[k] || {}).length);
   set('dirty', D !== saved ? '● 未保存' : changes ? '草稿已保存' : '原始状态');
   $('undo').disabled = !undo.length;
   $('redo').disabled = !redo.length;
   $('save').disabled = opBusy || D === saved;
+  $('preflight').disabled = opBusy;
+  $('observe').disabled = opBusy || !clipName;
   $('build').disabled = opBusy || !changes;
 }
 // Copy only the branch being changed. Large PNG strings remain shared across history snapshots.
@@ -849,11 +881,17 @@ function replaceAt(root, path, v) {
 function commit(path, v) {
   commitDraft(replaceAt(D, path, v));
 }
+function advanceDraftRevision() {
+  draftRevision++;
+  agentBasis = null;
+}
 function commitDraft(next) {
+  if (gesture?.tx) endViewInput(null, true);
   undo.push(D);
   if (undo.length > 24) undo.shift();
   redo = [];
   D = next;
+  advanceDraftRevision();
   lastTracks = null;
   badges();
   inspect();
@@ -861,13 +899,14 @@ function commitDraft(next) {
 }
 async function undoRedo(back) {
   cancelCurveInput();
-  if (gesture?.op === 'pose' || gesture?.op === 'gizmo') endGesture(true);
+  if (gesture?.tx || gesture?.op === 'gizmo') endViewInput(null, true);
   let a = back ? undo : redo,
     b = back ? redo : undo;
   if (!a.length) return;
   let old = D;
   b.push(D);
   D = a.pop();
+  advanceDraftRevision();
   keySelection = null;
   lastTracks = null;
   badges();
@@ -1070,6 +1109,7 @@ function inspect() {
       '投影视图',
       plane,
       x => {
+        if (gesture?.tx) endViewInput(null, true);
         plane = x;
         cam = null;
         inspect();
@@ -1087,6 +1127,7 @@ function inspect() {
       '顶点编号',
       vertex,
       n => {
+        if (gesture?.tx) endViewInput(null, true);
         vertex = clamp(Math.round(n), 0, m.positions.length - 1);
         inspect();
         drawSoon();
@@ -1391,7 +1432,7 @@ function liveKeys() {
 function liveLists() {
   if (curveDrag) return [[id, curveDrag.keys]];
   if (gesture?.op === 'gizmo') return [[id, gesture.keys]];
-  if (gesture?.op === 'pose') return Object.entries(gesture.keys);
+  if (gesture?.op === 'pose') return Object.entries(editPreview(gesture)?.keys ?? {});
   return [];
 }
 // D.keys with channel tok of this clip set to keys, in the smallest draft form: no entry
@@ -2075,6 +2116,7 @@ function niceStep(raw) {
 function overviewDraw(d) {
   const [w, h, dpr] = sizeCanvas(overview);
   if (!w || !h) return;
+  if (perf) perf.overviewDraws++;
   const ctx = overview.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
@@ -2090,6 +2132,7 @@ function overviewDraw(d) {
 function graph() {
   const [w, h, dpr] = sizeCanvas(curve);
   if (!w || !h) return;
+  if (perf) perf.curveDraws++;
   const ctx = curve.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
@@ -2286,8 +2329,35 @@ function graph() {
   );
 }
 
-function draw() {
-  drawPreview();
+function editSource(op) {
+  const target = op === 'vertex' ? [mode, id, vertex, plane] : [mode, clipName, id, posing, t];
+  return { version: draftRevision, target: JSON.stringify(target) };
+}
+const editPreview = z => z.tx.read(editSource(z.op));
+const validEditNumber = n => Number.isFinite(n) && Math.abs(n) < 1e10;
+function activeMeshPreview() {
+  const xyz = gesture?.op === 'vertex' ? editPreview(gesture) : null;
+  const live = xyz ? { vertex, xyz } : null;
+  return previewMesh.project(mesh[id], plane, D.vertices[id], live);
+}
+// Only a click needs to inspect all vertices, using the current camera and the same 15px radius.
+function pickMeshVertex(x, y) {
+  if (!cam || !mesh[id]) return -1;
+  const { xy } = activeMeshPreview();
+  let best = -1,
+    limit = 15 ** 2;
+  for (let i = 0; i < xy.length; i += 2) {
+    const d = (cam.x + cam.s * xy[i] - x) ** 2 + (cam.y - cam.s * xy[i + 1] - y) ** 2;
+    if (d < limit) {
+      best = i / 2;
+      limit = d;
+    }
+  }
+  return best;
+}
+
+function draw(redrawTimeline = true) {
+  drawPreview(redrawTimeline);
   view.dataset.viewport = JSON.stringify({
     mode,
     camera: cam,
@@ -2296,7 +2366,7 @@ function draw() {
   });
   filmCanvas.dataset.viewport = JSON.stringify({ mode, camera: filmView, panning: !!filmGesture });
 }
-function drawPreview() {
+function drawPreview(redrawTimeline) {
   if (!I || !D) return;
   if (mode !== 'bone' || !onionSkin || !id) delete view.dataset.onionState;
   $('onionLegend').hidden = mode !== 'bone' || !onionSkin || !C()?.channels[id];
@@ -2312,7 +2382,7 @@ function drawPreview() {
   hit = [];
   gizmo = poseHandle = null;
   delete view.dataset.poseHandle;
-  if (mode === 'bone') timelineView === 'sheet' ? drawSheet() : graph();
+  if (mode === 'bone' && redrawTimeline) timelineView === 'sheet' ? drawSheet() : graph();
   if (!id && mode !== 'parts') return;
   if (['np', 'shot', 'cam'].includes(mode)) drawFilm();
   if (mode === 'shot') {
@@ -2361,54 +2431,27 @@ function drawPreview() {
     return;
   }
   if (mode === 'mesh') {
-    let m = mesh[id];
-    if (!m) return;
-    let [a, b] = axes(),
-      v = m.positions,
-      xy = new Float32Array(v.length * 2),
-      ed = D.vertices[id] || {};
-    for (let j = 0; j < v.length; j++) {
-      let p = gesture?.op === 'vertex' && j === vertex ? gesture.val : (ed[j] ?? v[j]);
-      xy[2 * j] = p[a];
-      xy[2 * j + 1] = p[b];
-    }
-    cam ??= fit(
-      v.map(p => p[a]),
-      v.map(p => p[b]),
-    );
-    if (gpu && m.uv.length && m.texture) {
+    if (!mesh[id]) return;
+    const part = activeMeshPreview();
+    if (perf) perf.meshFrames++;
+    cam ??= fit(part.xs, part.ys);
+    if (gpu && part.topology.uv.length && part.tex) {
       wc.style.visibility = 'visible';
-      gpu(
-        [{ xy, uv: (m._u ??= m.uv.flat()), tr: (m._t ??= m.triangles.flat()), tex: m.texture }],
-        img,
-        cam,
-        w,
-        h,
-      );
+      gpu([part], img, cam, w, h);
     }
     if (wire || !gpu) {
-      g.beginPath();
-      for (let [j, k, l] of m.triangles) {
-        let P = i => map(xy[i * 2], xy[i * 2 + 1]);
-        g.moveTo(...P(j));
-        g.lineTo(...P(k));
-        g.lineTo(...P(l));
-        // closePath() on this growing path stalls Chromium with dense meshes.
-        // Draw the closing edge explicitly, retaining every triangle.
-        g.lineTo(...P(j));
-      }
+      g.save();
+      // The cached path stays in model space; only its transform changes during navigation.
+      g.setTransform(d * cam.s, 0, 0, -d * cam.s, d * cam.x, d * cam.y);
       g.strokeStyle = '#80e3cf85';
-      g.lineWidth = 0.65;
-      g.stroke();
+      g.lineWidth = 0.65 / cam.s;
+      g.stroke(previewMesh.wirePath(part));
+      g.restore();
     }
-    for (let j = 0; j < v.length; j++) {
-      let [x, y] = map(xy[j * 2], xy[j * 2 + 1]);
-      hit.push({ k: j, x, y });
-    }
-    let p = hit[vertex];
-    if (p) {
-      circle(p.x, p.y, 5, '#ffc56f');
-      text('#' + vertex, p.x + 7, p.y - 4);
+    if (vertex * 2 < part.xy.length) {
+      const [x, y] = map(part.xy[2 * vertex], part.xy[2 * vertex + 1]);
+      circle(x, y, 5, '#ffc56f');
+      text('#' + vertex, x + 7, y - 4);
     }
     set('stamp', `${plane[0]} / ${plane[1]} · 顶点 ${vertex}`);
     return;
@@ -2532,53 +2575,97 @@ const deg = Math.PI / 180,
 // by a constant 180° when q mirrors, which cancels in the differences it is used for.
 const parentAngle = (q, x, y) => Math.atan2(q[0] * y - q[2] * x, q[3] * x - q[1] * y) / deg;
 function startPose(toks, x, y) {
-  let plan = posePlan(toks),
-    bn = poseHandle.bn;
-  setClock(plan.time);
-  // The bone's matrices at the edit's time. A drag changes this bone only, so its parent stays.
-  let m = bonesAt(pose, patchedTracks(), plan.time),
+  const plan = posePlan(toks),
+    bn = poseHandle.bn,
+    before = t;
+  // Freeze the edit frame and camera scale; subsequent samples never read the live pose.
+  const m = bonesAt(pose, patchedTracks(), plan.time),
     i = pose._idx[bn],
     b = m[i],
     q = m[pose._idx[pose.bones[i].parent]] ?? [1, 0, 0, 1, 0, 0],
     [ox, oy] = map(b[4], b[5]),
-    z = { op: 'pose', clip: clipName, bone: bn, plan, toks, q, x, y, ox, oy, deltas: {}, keys: {} };
+    baseline = { plan, toks, q, x, y, ox, oy, scale: cam.s };
   if (Math.abs(q[0] * q[3] - q[1] * q[2]) < 1e-12)
     throw Error('该帧父骨骼缩放为零或接近零，不能编辑这根骨骼的姿势');
+  const deltas = Object.fromEntries(toks.map(k => [k, 0]));
+  const initial = { deltas, keys: Object.fromEntries(poseKeys(plan, deltas)) };
   if (toks[0].endsWith('/rotate/value')) {
-    // The bone's x axis, or its parent's if it is scaled to nothing.
-    z.dir = Math.hypot(b[0], b[2]) > 1e-9 ? [b[0], b[2]] : [q[0], q[2]];
-    z.angle = Math.atan2(oy - y, x - ox) / deg;
-    z.turn = 0;
-    z.local = parentAngle(q, ...z.dir);
+    baseline.dir = Math.hypot(b[0], b[2]) > 1e-9 ? [b[0], b[2]] : [q[0], q[2]];
+    initial.angle = Math.atan2(oy - y, x - ox) / deg;
+    initial.turn = 0;
+    initial.local = parentAngle(q, ...baseline.dir);
   }
-  for (let k of toks) z.deltas[k] = 0;
-  z.keys = Object.fromEntries(poseKeys(plan, z.deltas));
-  gesture = z;
+  setClock(plan.time);
+  gesture = {
+    op: 'pose',
+    clip: clipName,
+    channel: id,
+    plan,
+    before,
+    editTime: t,
+    tx: beginEdit({
+      ...editSource('pose'),
+      baseline,
+      initial,
+      project: projectPose,
+      valid: p =>
+        p !== null &&
+        Object.values(p.keys).every(keys => keys.every(([, v]) => validEditNumber(v))),
+      changed: (_, p) => Object.values(p.deltas).some(v => fr(v) !== 0),
+    }),
+  };
 }
-// A pose drag to (x, y): the ring turns the bone's x axis on screen by the angle the pointer
-// has turned around its origin; the cross moves the origin with the pointer.
-function dragPose(z, x, y) {
+// Only winding state belongs to the last accepted sample. Positions and keys are
+// always evaluated against the fixed camera, parent matrix and channel plan.
+function projectPose(z, [x, y], prev) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const next = { ...prev, deltas: {} };
   if (z.dir) {
-    let a = Math.atan2(z.oy - y, x - z.ox) / deg;
-    z.turn += wrap(a - z.angle);
-    z.angle = a;
-    let c = Math.cos(z.turn * deg),
-      s = Math.sin(z.turn * deg),
+    if (Math.hypot(x - z.ox, y - z.oy) < 1) return null;
+    const a = Math.atan2(z.oy - y, x - z.ox) / deg,
+      turn = prev.turn + wrap(a - prev.angle),
+      c = Math.cos(turn * deg),
+      s = Math.sin(turn * deg),
       [dx, dy] = z.dir,
-      local = parentAngle(z.q, dx * c - dy * s, dx * s + dy * c);
-    z.deltas[z.toks[0]] += wrap(local - z.local);
-    z.local = local;
+      local = parentAngle(z.q, dx * c - dy * s, dx * s + dy * c),
+      k = z.toks[0];
+    next.deltas[k] = prev.deltas[k] + wrap(local - prev.local);
+    Object.assign(next, { angle: a, turn, local });
   } else {
-    let q = z.q,
+    const q = z.q,
       det = q[0] * q[3] - q[1] * q[2],
-      wx = (x - z.x) / cam.s,
-      wy = (z.y - y) / cam.s;
-    for (let k of z.toks)
-      z.deltas[k] = k.endsWith('/x')
+      wx = (x - z.x) / z.scale,
+      wy = (z.y - y) / z.scale;
+    for (const k of z.toks)
+      next.deltas[k] = k.endsWith('/x')
         ? (q[3] * wx - q[1] * wy) / det
         : (q[0] * wy - q[2] * wx) / det;
   }
-  z.keys = Object.fromEntries(poseKeys(z.plan, z.deltas));
+  next.keys = Object.fromEntries(poseKeys(z.plan, next.deltas));
+  return next;
+}
+function startVertex(x, y) {
+  const xyz = [...currentXYZ()],
+    [a, b] = axes();
+  const baseline = { xyz, a, b, x, y, scale: cam.s };
+  gesture = {
+    op: 'vertex',
+    mesh: id,
+    vertex,
+    tx: beginEdit({
+      ...editSource('vertex'),
+      baseline,
+      initial: xyz,
+      project: (base, [X, Y]) => {
+        const next = [...base.xyz];
+        next[base.a] += (X - base.x) / base.scale;
+        next[base.b] -= (Y - base.y) / base.scale;
+        return next;
+      },
+      valid: next => next.every(validEditNumber),
+      changed: (base, next) => base.xyz.some((v, i) => v !== next[i]),
+    }),
+  };
 }
 function drawGizmo() {
   gizmo = null;
@@ -2719,7 +2806,7 @@ function pointerStart(e) {
     gesture = { op: 'pan', button: e.button, x, y, cx: cam.x, cy: cam.y, autoFrame };
     autoFrame = false;
     previewCursors();
-    drawSoon();
+    drawViewSoon();
     return;
   }
   if (e.button !== 0) return;
@@ -2754,16 +2841,15 @@ function pointerStart(e) {
     paint(x, y);
   }
   if (mode === 'mesh') {
-    let v = nearest(x, y, hit);
-    if (!v) return;
-    vertex = v.k;
+    const picked = pickMeshVertex(x, y);
+    if (picked < 0) return;
+    vertex = picked;
     if (vertexReason(mesh[id], vertex)) {
       inspect();
       drawSoon();
       return;
     }
-    let raw = currentXYZ();
-    gesture = { op: 'vertex', x, y, old: [...raw], val: [...raw] };
+    startVertex(x, y);
     inspect();
     drawSoon();
   }
@@ -2879,6 +2965,8 @@ function pointerMove(e) {
   } else if (z.op === 'pan') {
     cam.x = z.cx + x - z.x;
     cam.y = z.cy + y - z.y;
+    drawViewSoon();
+    return;
   } else if (z.op === 'paint') paint(x, y);
   else if (z.op === 'event') {
     z.value = fr(clamp(z.old + ((x - z.x) / (W - 83)) * I.duration, 0, I.duration));
@@ -2896,11 +2984,11 @@ function pointerMove(e) {
       s,
       v + (C().channels[id].whole || i === keyNo ? delta : 0),
     ]);
-  } else if (z.op === 'pose') {
-    dragPose(z, x, y);
-    updateKeyFields();
+  } else if (z.tx) {
+    if (!z.tx.update(editSource(z.op), [x, y])) return;
+    if (z.op === 'pose') updateKeyFields();
   } else if (z.op === 'scrub') setClock(((x - 66) / (W - 83)) * I.duration);
-  else if (z.op === 'vertex' || z.op === 'camera') {
+  else if (z.op === 'camera') {
     let [a, b] = axes();
     z.val[a] = z.old[a] + (x - z.x) / cam.s;
     z.val[b] = z.old[b] - (y - z.y) / cam.s;
@@ -2917,7 +3005,7 @@ function endGesture(cancel = false) {
       cam.y = z.cy;
       autoFrame = z.autoFrame;
     }
-    drawSoon();
+    drawViewSoon();
     return;
   }
   if (z.op === 'prop') {
@@ -2936,19 +3024,27 @@ function endGesture(cancel = false) {
     drawSoon();
     return;
   }
-  if (z.op === 'pose') {
+  if (z.tx) {
+    if (cancel) z.tx.cancel();
+    else if (
+      z.tx.finish(editSource(z.op), p => {
+        if (z.op === 'pose') putPose(z.plan, p.deltas);
+        else commit(['vertices', z.mesh, String(z.vertex)], p);
+      })
+    )
+      return;
     if (
-      cancel ||
-      mode !== 'bone' ||
-      !posing ||
-      z.clip !== clipName ||
-      z.bone !== id.split('/')[0] ||
-      !putPose(z.plan, z.deltas)
+      z.op === 'pose' &&
+      mode === 'bone' &&
+      id === z.channel &&
+      clipName === z.clip &&
+      t === z.editTime
     ) {
+      setClock(z.before);
       keyNo = nearestKey();
-      inspect();
-      drawSoon();
     }
+    inspect();
+    drawSoon();
     return;
   }
   if (cancel) {
@@ -2969,13 +3065,13 @@ function endGesture(cancel = false) {
     list(id);
     inspect();
   }
-  if ((z.op === 'vertex' || z.op === 'camera') && z.old.some((v, i) => v !== z.val[i]))
-    commit(z.op === 'vertex' ? ['vertices', id, String(vertex)] : ['cameras', id], z.val);
+  if (z.op === 'camera' && z.old.some((v, i) => v !== z.val[i])) commit(['cameras', id], z.val);
   drawSoon();
 }
 view.onpointerleave = () => {
+  if (!hover) return;
   hover = null;
-  drawSoon();
+  drawViewSoon();
 };
 view.onpointerdown = pointerStart;
 view.onpointermove = pointerMove;
@@ -2996,7 +3092,7 @@ view.onwheel = e => {
   cam.s = clamp(cam.s * Math.exp(-e.deltaY * 0.0015), 0.001, 40000);
   cam.x = x - u * cam.s;
   cam.y = y + v * cam.s;
-  drawSoon();
+  drawViewSoon();
 };
 filmCanvas.onpointerdown = e => {
   if (filmGesture || ![0, 1, 2].includes(e.button) || $('scene').hidden) return;
@@ -3036,7 +3132,7 @@ filmCanvas.onwheel = e => {
   drawSoon();
 };
 window.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !authorPick && (gesture?.op === 'pan' || filmGesture)) {
+  if (e.key === 'Escape' && !authorPick && (gesture?.op === 'pan' || gesture?.tx || filmGesture)) {
     e.preventDefault();
     endViewInput(null, true);
     endFilmInput(null, true);
@@ -3337,10 +3433,10 @@ $('fit').onclick = () => {
   filmView = { s: 1, x: 0, y: 0 };
   autoFrame = true;
   cam = null;
-  drawSoon();
+  drawViewSoon();
 };
 $('poseMode').onclick = () => {
-  if (gesture?.op === 'pose') endGesture(true);
+  if (gesture?.op === 'pose') endViewInput(null, true);
   posing = !posing;
   $('poseMode').classList.toggle('on', posing);
   $('poseMode').setAttribute('aria-pressed', String(posing));
@@ -3416,15 +3512,119 @@ $('importPng').onchange = async e => {
     error(ex);
   }
 };
+async function locatePreflight(target) {
+  const tab = [...$('tabs').children].find(b => b.dataset.mode === target.mode && !b.disabled);
+  if (!tab) return false;
+  if (target.mode === 'bone') {
+    if (!Object.hasOwn(I.clips, target.clip)) return false;
+    clipName = $('clips').value = target.clip;
+    lastTracks = null;
+  }
+  await changeMode(target.mode);
+  if (mode !== target.mode) return false;
+  const id = target.mask ? pose?.parts.find(p => p.maskGroup === target.asset)?.name : target.asset;
+  if (!id) return false;
+  if (mode === 'bone' && !C()?.channels[id]) {
+    // Read-only channels are shown in the tree but deliberately cannot become edit targets.
+    $('filter').value = id.split('/')[0];
+    renderBoneTree();
+    const node = [...$('boneTree').querySelectorAll('[data-channel]')].find(
+      b => b.dataset.channel === id,
+    );
+    if (!node) return false;
+    for (let row = node.closest('details'); row; row = row.parentElement.closest('details'))
+      row.open = true;
+    node.scrollIntoView({ block: 'center' });
+    return true;
+  }
+  if (![...$('assets').options].some(o => o.value === id)) return false;
+  $('assets').value = id;
+  await select(id);
+  if (mode !== target.mode || $('assets').value !== id) return false;
+  const at = value =>
+    typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) ? Number(value) : -1;
+  const vertexNo = at(target.vertex),
+    key = at(target.key);
+  if (mode === 'mesh' && vertexNo >= 0 && vertexNo < mesh[id].positions.length) vertex = vertexNo;
+  if (mode === 'shot' && I.sceneCurves[id].keys[key]) {
+    shotKey = key;
+    setClock(I.sceneCurves[id].keys[key].time);
+  }
+  if (mode === 'bone' && keysOf()[key]) {
+    keyNo = key;
+    setClock(keysOf()[key][0]);
+  }
+  inspect();
+  drawSoon();
+  return true;
+}
+function showPreflight(report, version) {
+  const dialog = $('preflightDialog'),
+    list = $('preflightIssues');
+  set(
+    'preflightSummary',
+    report.ok
+      ? '当前草稿通过导出规则检查；尚未生成或回读候选包。'
+      : '当前草稿不能导出：' + (report.issues.length + report.omitted) + ' 项问题。',
+  );
+  list.replaceChildren();
+  for (const { code, title, message, hint, target } of report.issues) {
+    const item = el('li');
+    item.dataset.code = code;
+    item.append(el('strong', title));
+    if (target) {
+      const info = [
+        target.clip,
+        target.asset,
+        target.vertex === undefined ? null : '顶点 ' + target.vertex,
+        target.key === undefined ? null : '关键帧 ' + target.key,
+        target.field,
+      ].filter(Boolean);
+      item.append(el('p', info.join(' · ')));
+    }
+    item.append(el('p', message), el('p', hint));
+    if (target) {
+      const locate = el('button', '定位对象');
+      locate.onclick = async () => {
+        dialog.close();
+        try {
+          if (version !== draftRevision) throw Error('草稿已改变，请重新预检');
+          if (!(await locatePreflight(target)))
+            throw Error('当前界面找不到此对象，请核对预检中的标识');
+          set('status', '预检定位：' + title + '。' + hint);
+        } catch (e) {
+          error(e);
+        }
+      };
+      item.append(locate);
+    }
+    list.append(item);
+  }
+  if (report.omitted)
+    list.append(el('li', '还有 ' + report.omitted + ' 项。请先修正已列问题再重查。'));
+  dialog.showModal();
+}
 async function persist(act) {
-  if (opBusy) return;
+  if (opBusy || !D) return;
   stop();
+  if (gesture?.tx) endViewInput(null, true);
   opBusy = true;
   badges();
-  set('status', act === 'save' ? '正在保存草稿…' : '正在写回并重新读取候选包，请稍候…');
-  let snapshot = D;
+  set('status', act === 'save' ? '正在保存草稿…' : '正在检查导出规则…');
+  const snapshot = D,
+    version = draftRevision;
   try {
-    let result = await api(act, snapshot);
+    if (act !== 'save') {
+      const report = await api('preflight', snapshot);
+      if (version !== draftRevision) throw Error('草稿已改变，请重新预检');
+      if (act === 'preflight' || !report.ok) {
+        set('status', report.ok ? '预检通过，尚未导出' : '导出预检发现问题');
+        showPreflight(report, version);
+        return;
+      }
+      set('status', '正在写回并重新读取候选包，请稍候…');
+    }
+    const result = await api(act, snapshot);
     if (act === 'save') {
       saved = snapshot;
       set('status', '已保存。下次打开同一工程会恢复。');
@@ -3444,10 +3644,32 @@ async function persist(act) {
 $('undo').onclick = () => undoRedo(true).catch(error);
 $('redo').onclick = () => undoRedo(false).catch(error);
 $('save').onclick = () => persist('save');
+$('preflight').onclick = () => persist('preflight');
+$('observe').onclick = openAgent;
+$('downloadObservation').onclick = captureObservation;
+$('agentPick').onclick = () => $('agentFile').click();
+$('agentFile').onchange = e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (file) stageAgentProposal(file);
+};
+$('agentApply').onclick = applyAgentProposal;
+$('agentClose').onclick = () => $('agentDialog').close();
+$('agentDialog').onclose = () => {
+  agentRun++;
+  clearAgentPreview();
+};
+$('preflightClose').onclick = () => $('preflightDialog').close();
 $('build').onclick = () => persist('build');
 $('closeDialog').onclick = () => $('result').close();
 window.onkeydown = e => {
-  if (!D || e.repeat || document.querySelector('#authorDialog[open], #transferDialog[open]'))
+  if (
+    !D ||
+    e.repeat ||
+    document.querySelector(
+      '#authorDialog[open], #transferDialog[open], #preflightDialog[open], #agentDialog[open]',
+    )
+  )
     return;
   if (authorPick) {
     if (e.key === 'Escape') {
@@ -3585,7 +3807,7 @@ function propImage(k, p) {
     .decode()
     .then(() => {
       if (partImages.get(k) !== p.png) return;
-      if (k.startsWith('mark_')) {
+      if (k.startsWith('mark_') || k.startsWith('recolor:')) {
         let c = el('canvas');
         c.width = im.width;
         c.height = im.height;
@@ -3635,6 +3857,10 @@ function costume(m, activeClip = clipName, local = t) {
     if (skin) {
       propImage('skin:' + a.name, skin);
       p = { ...p, tex: 'skin:' + a.name, uv: a.newUV };
+    } else if (D.recolors?.[a.recolorSlot]) {
+      const tex = 'recolor:' + a.recolorSlot;
+      propImage(tex, D.recolors[a.recolorSlot]);
+      p = { ...p, tex: img[tex] ? tex : p.tex };
     }
     return { ...p, name: a.name, anchor: a.anchor };
   });
@@ -3794,6 +4020,9 @@ function surfacePulse(v, active, local) {
     cycles *= duration / reference;
     if (I.clipLoops?.[active]) cycles = Math.max(1, Math.round(cycles));
   }
+  if (v.timing === 'fit') {
+    cycles = I.clipFrames?.[active] === 2 && !I.clipLoops?.[active] ? 0.5 : Math.max(1, cycles);
+  }
   return (v.amplitude * (1 - Math.cos(2 * Math.PI * cycles * clamp(local / duration, 0, 1)))) / 2;
 }
 function surfaceFrame(k, v, p, m, active, local) {
@@ -3878,7 +4107,16 @@ function surfaceTools(v) {
       },
       { step: 1 },
     );
-    memo(
+    if (alpha)
+      field('短动作呼吸', v.timing || 'tempo', x => commit(['marks', k, 'timing'], x), {
+        choices: [
+          ['tempo', '保持原节奏'],
+          ['fit', '适配动作时长'],
+        ],
+      });
+    if (alpha && v.timing === 'fit')
+      memo('短动作也会安排一个呼吸；只有两帧的非循环动作只做淡入。');
+    else memo(
       '当前设定：每 ' +
         (I.clips[v.clip] / v.cycles).toFixed(2) +
         (v.scope === 'all'
@@ -3960,6 +4198,8 @@ function partTools() {
     cam = fit(x, y);
     drawSoon();
   });
+  if (D.recolors?.[p?.recolorSlot]?.parts.includes(p.name))
+    memo('此片使用专属颜色图集，未改原图集、顶点、UV 或蒙皮。');
   if (p?.lock) {
     if (p.maskGroup) {
       let group = p.maskGroup,
@@ -4067,6 +4307,268 @@ function fittingLayer(canvas, rows, cam, images = img) {
     fittingGPU(rows, images, cam, w, h);
     ctx.drawImage(fittingScratch, 0, 0);
   } else drawSoftware(rows, ctx, (x, y) => [cam.x + cam.s * x, cam.y - cam.s * y], images);
+}
+// Off-screen actor evidence uses the same skinning, draft textures and materials as the stage.
+async function observationLayers(view, state, current) {
+  const name = view.clip;
+  const [p, clip] = await Promise.all([
+    pose || api('pose'),
+    clips[name] || api('clip?id=' + encodeURIComponent(name)),
+    ...Object.keys(I.textures)
+      .filter(k => k[0] === 'm')
+      .map(k => imageFor(k)),
+    ...Object.keys(state.vertices)
+      .filter(k => !mesh[k])
+      .map(async k => {
+        mesh[k] = await api('mesh?id=' + encodeURIComponent(k));
+        lastVerts = null;
+      }),
+  ]);
+  current();
+  pose = p;
+  clips[name] = clip;
+  view.time = clamp(view.time, 0, clip.duration);
+  const matrices = bonesAt(pose, patchedTracks(name), view.time);
+  costume(matrices, name, view.time);
+  await Promise.all(loadingArt.values());
+  current();
+  return { rows: costume(matrices, name, view.time), allRows: partFrame, matrices };
+}
+function observationCamera(rows, width, height) {
+  let left = Infinity,
+    right = -Infinity,
+    bottom = Infinity,
+    top = -Infinity;
+  for (const { xy } of rows) {
+    for (let i = 0; i < xy.length; i += 2) {
+      if (!Number.isFinite(xy[i]) || !Number.isFinite(xy[i + 1])) continue;
+      left = Math.min(left, xy[i]);
+      right = Math.max(right, xy[i]);
+      bottom = Math.min(bottom, xy[i + 1]);
+      top = Math.max(top, xy[i + 1]);
+    }
+  }
+  if (left === Infinity) return { x: width / 2, y: height / 2, s: 1 };
+  const s = Math.min(
+    (width - 30) / Math.max(1, right - left),
+    (height - 30) / Math.max(1, top - bottom),
+  );
+  return { x: (width - s * (left + right)) / 2, y: (height + s * (top + bottom)) / 2, s };
+}
+function saveBlob(data, filename) {
+  const a = el('a');
+  a.href = URL.createObjectURL(data);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+let agentBasis,
+  agentDraft,
+  agentRun = 0;
+const agentOpen = () => $('agentDialog').open;
+const agentMessage = msg => set('agentStatus', msg);
+const agentCurrent = basis => basis?.version === draftRevision && basis.draft === D;
+function agentButtons() {
+  $('downloadObservation').disabled = opBusy;
+  $('agentPick').disabled = opBusy || !agentCurrent(agentBasis);
+  $('agentApply').disabled = opBusy || !agentDraft || !agentCurrent(agentDraft.basis);
+}
+function agentBusy(busy) {
+  opBusy = busy;
+  badges();
+  agentButtons();
+}
+function clearAgentPreview() {
+  agentDraft = null;
+  $('agentReview').hidden = true;
+  $('agentChanges').replaceChildren();
+  agentButtons();
+}
+function openAgent() {
+  if (!D || !clipName || opBusy || agentOpen()) return;
+  stop();
+  endViewInput(null, true);
+  cancelCurveInput();
+  if (!agentCurrent(agentBasis)) agentBasis = null;
+  clearAgentPreview();
+  agentMessage(
+    agentBasis
+      ? '可以导入针对这份快照的 JSON 提案。'
+      : '生成快照后，请保留这个编辑页面不刷新、不修改草稿。',
+  );
+  $('agentDialog').showModal();
+}
+function agentGuard(basis, run) {
+  if (!agentOpen() || run !== agentRun) throw Error('审阅已关闭');
+  if (!agentCurrent(basis) || (basis.id && basis !== agentBasis))
+    throw Error('草稿或快照已变化，请重新生成观察快照');
+}
+async function captureObservation() {
+  if (!agentOpen() || !D || !clipName || opBusy) return;
+  clearAgentPreview();
+  const state = D,
+    version = draftRevision;
+  const view = { clip: clipName, time: ['parts', 'bone', 'cam'].includes(mode) ? t : 0 };
+  const candidate = { draft: state, version, view },
+    run = ++agentRun;
+  const current = () => agentGuard(candidate, run);
+  agentBusy(true);
+  agentMessage('正在生成本地只读观察快照…');
+  try {
+    const canvas = el('canvas');
+    canvas.width = 600;
+    canvas.height = 600;
+    const { rows } = await observationLayers(view, state, current);
+    fittingLayer(canvas, rows, observationCamera(rows, canvas.width, canvas.height));
+    const response = await fetch('observe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ draft: state, view, frame: canvas.toDataURL().split(',')[1] }),
+    });
+    if (!response.ok) throw Error((await response.json()).error || response.status);
+    const zip = await response.blob();
+    current();
+    const id = response.headers.get('X-Model-Observation');
+    if (!id) throw Error('快照缺少版本标识');
+    agentBasis = { ...candidate, id };
+    saveBlob(zip, 'model-' + I.id + '-observation.zip');
+    const message =
+      '观察快照已下载：' + view.clip + ' · ' + view.time.toFixed(3) + ' s。未保存或修改草稿。';
+    set('status', message);
+    agentMessage(message);
+  } catch (e) {
+    if (agentOpen() && run === agentRun) agentMessage('未完成：' + e.message);
+  } finally {
+    agentBusy(false);
+  }
+}
+const agentFields = {
+  label: '名称',
+  bone: '挂点',
+  x: '水平偏移',
+  y: '垂直偏移',
+  angle: '角度',
+  scale: '缩放',
+  depth: '深度',
+};
+function agentDescription(change) {
+  const { op, part, before, after } = change;
+  if (op === 'part.visibility')
+    return (after ? '隐藏：' : '恢复：') + part + (change.masked ? '（贴图仍被遮罩）' : '');
+  if (op === 'attachment.add')
+    return (
+      '新增附件「' +
+      after.label +
+      '」 · ' +
+      change.vertices +
+      ' 顶点 · ' +
+      Object.entries(agentFields)
+        .filter(([key]) => key !== 'label')
+        .map(([key, label]) => label + ' ' + after[key])
+        .join('；')
+    );
+  return (
+    '调整附件「' +
+    before.label +
+    '」：' +
+    Object.entries(agentFields)
+      .filter(([key]) => before[key] !== after[key])
+      .map(([key, label]) => label + ' ' + before[key] + ' → ' + after[key])
+      .join('；')
+  );
+}
+function proposalRows(allRows, next, matrices) {
+  const keep = allRows.filter(
+    row =>
+      !Object.hasOwn(next.props, row.name) &&
+      !Object.hasOwn(next.hidden, row.name) &&
+      !next.masked?.[pose._maskByName[row.name]],
+  );
+  for (const [k, p] of Object.entries(next.props))
+    keep.push({ ...rigidFrame(p, matrices[pose._idx[p.bone]]), tex: k, name: k });
+  return keep;
+}
+async function stageAgentProposal(file) {
+  const basis = agentBasis;
+  if (opBusy || !agentOpen() || !agentCurrent(basis)) return;
+  clearAgentPreview();
+  const run = ++agentRun,
+    current = () => agentGuard(basis, run);
+  agentBusy(true);
+  agentMessage('正在检查提案并生成对照预览…');
+  try {
+    const { decodeProposal, materializeProposal } = await import('./model_agent.js');
+    const { proposal, art } = await decodeProposal(file, basis, current);
+    current();
+    const result = await api('proposal-preview', { draft: basis.draft, proposal });
+    current();
+    const { next, fresh } = materializeProposal(basis.draft, proposal, art, result);
+    const { rows, allRows, matrices } = await observationLayers(
+      { ...basis.view },
+      basis.draft,
+      current,
+    );
+    const after = proposalRows(allRows, next, matrices);
+    const left = $('agentBefore'),
+      right = $('agentAfter');
+    const view = observationCamera([...rows, ...after], left.width, left.height);
+    fittingLayer(left, rows, view);
+    fittingLayer(right, after, view, { ...img, ...fresh });
+    set('agentSummary', proposal.summary || '（没有提案说明）');
+    set(
+      'agentView',
+      '同一取景对照：' +
+        basis.view.clip +
+        ' · ' +
+        basis.view.time.toFixed(3) +
+        ' s（正交投影，不显示 Unity 深度）',
+    );
+    $('agentChanges').replaceChildren(
+      ...result.changes.map(change => el('li', agentDescription(change))),
+    );
+    agentDraft = { basis, next };
+    $('agentReview').hidden = false;
+    const collapsed = result.changes.some(change => {
+      if (change.op === 'part.visibility') return false;
+      const [a, b, c, d] = matrices[pose._idx[change.after.bone]];
+      return Math.abs(a * d - b * c) < 1e-7;
+    });
+    agentMessage(
+      collapsed
+        ? '校验通过，但有附件挂点在此帧缩到不可见。可换到能看到挂点的动作帧并重新生成快照。'
+        : '校验通过。这些更改尚未应用，请检查模型和改动列表。',
+    );
+  } catch (e) {
+    if (agentOpen() && run === agentRun) agentMessage('未接受提案：' + e.message);
+  } finally {
+    agentBusy(false);
+  }
+}
+async function applyAgentProposal() {
+  if (opBusy || !agentOpen() || !agentDraft) return;
+  const { basis, next } = agentDraft,
+    run = ++agentRun;
+  agentBusy(true);
+  try {
+    agentGuard(basis, run);
+    await api('validate', next);
+    agentGuard(basis, run);
+    commitDraft(next);
+    if (mode === 'parts') {
+      list(id);
+      inspect();
+    }
+    agentBasis = null;
+    $('agentDialog').close();
+    set('status', '已应用 Agent 提案，可一步撤销；未保存、未导出。');
+  } catch (e) {
+    if (agentOpen() && run === agentRun) {
+      clearAgentPreview();
+      agentMessage('未应用提案：' + e.message);
+    }
+  } finally {
+    agentBusy(false);
+  }
 }
 async function startAuthor(edit = null, replacing = null) {
   try {
@@ -4244,6 +4746,7 @@ $('importPart').onchange = async e => {
       },
       hidden: replace ? { ...D.hidden, [existing]: true } : D.hidden,
     };
+    advanceDraftRevision();
     areaReset();
     list(k);
     inspect();
