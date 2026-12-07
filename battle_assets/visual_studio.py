@@ -50,9 +50,13 @@ STATIC = {
     '': ('index.html', 'text/html; charset=utf-8'),
     'app.js': ('app.js', JS),
     'render.js': ('render.js', JS),
+    'key_batch.js': ('key_batch.js', JS),
+    'key_transfer.js': ('key_transfer.js', JS),
     'part_author.js': ('part_author.js', JS),
     'library.js': ('library.js', JS),
     'style.css': ('style.css', 'text/css; charset=utf-8'),
+    'workbench.js': ('workbench.js', JS),
+    'workbench.css': ('workbench.css', 'text/css; charset=utf-8'),
 }
 EX = SAMPLES  # launch_visual.pyw and QA scripts import it under this name
 KEYS = (
@@ -739,6 +743,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             route, i = self.route()
             app = self.server.app
+            if route == 'workbench' or (route == '' and app is None):
+                from studio_workbench import page
+
+                return self.reply(page(ASSETS), 'text/html; charset=utf-8')
+            if route == 'workbench-info':
+                return self.reply({'workbench': True, 'output': str(self.server.library.base)})
             if route in STATIC:
                 name, typ = STATIC[route]
                 return self.reply((ASSETS / name).read_bytes(), typ)
@@ -747,10 +757,14 @@ class Handler(BaseHTTPRequestHandler):
             if route == 'library-settings':
                 return self.reply(
                     self.server.library.settings()
-                    | {'currentRegion': self.server.region, 'currentModel': app.id}
+                    | {'currentRegion': self.server.region, 'currentModel': app.id if app else None}
                 )
             if route == 'library-catalog':
                 return self.reply(self.server.library.catalog(i))
+            if route == 'info' and app is None:
+                return self.reply({'workbench': True, 'loaded': False, 'toolboxLibrary': True})
+            if route in ('info', 'draft', 'mesh', 'clip', 'cutin', 'pose', 'image') and app is None:
+                return self.reply({'error': '请先打开或导入模型'}, status=409)
             if route == 'info':
                 return self.reply(
                     app.info()
@@ -782,7 +796,16 @@ class Handler(BaseHTTPRequestHandler):
             route, _ = self.route()
             require(
                 route
-                in ('validate', 'save', 'build', 'library-settings', 'library-open', 'library-deps')
+                in (
+                    'validate',
+                    'save',
+                    'build',
+                    'library-settings',
+                    'library-open',
+                    'library-deps',
+                    'project-choose',
+                    'project-open',
+                )
                 and self.headers.get('Origin') == f'http://127.0.0.1:{self.server.server_port}'
                 and self.headers.get_content_type() == 'application/json',
                 'Invalid editing request',
@@ -791,6 +814,23 @@ class Handler(BaseHTTPRequestHandler):
             require(0 < n < 100 * 1024 * 1024, 'Payload too large')
             d = json.loads(self.rfile.read(n))
             app = self.server.app
+            require(isinstance(d, dict), '请求内容应为对象')
+            if route in ('project-choose', 'project-open'):
+                if not self.server.workbench_busy.acquire(False):
+                    return self.reply({'error': '正在选择或打开模型，请稍后再试'}, status=409)
+                try:
+                    from studio_workbench import choose, open_local
+
+                    result = (
+                        choose(d.get('kind'))
+                        if route == 'project-choose'
+                        else open_local(d, self.server.library)
+                    )
+                    return self.reply(result)
+                finally:
+                    self.server.workbench_busy.release()
+            if route in ('validate', 'save', 'build') and app is None:
+                return self.reply({'error': '请先打开或导入模型'}, status=409)
             if route == 'validate':
                 app.validate(d)
                 return self.reply({'ok': True})
@@ -875,13 +915,28 @@ def serve(
     library_base=None,
     region=None,
     seed=None,
+    empty=False,
 ):
-    app = Studio(model, np, output)
-    record = app.output / 'editor-session.txt'
+    app = None if empty else Studio(model, np, output)
+    if empty:
+        require(not seed and not resume, '空白工作台不能恢复模型会话或预载草稿')
+        Path(output).mkdir(parents=True, exist_ok=True)
+    record = Path(output) / 'workbench-session.txt' if empty else app.output / 'editor-session.txt'
     if seed and not (app.output / 'draft.json').exists():
         seed_actor_draft(app, seed)
-    if open_browser and record.is_file() and show_running_editor(record, app.fp):
-        return
+    if open_browser and record.is_file():
+        if empty:
+            old = record.read_text('utf8').strip()
+            if re.fullmatch(r'http://127[.]0[.]0[.]1:\d{1,5}/[A-Za-z0-9_-]{24}/', old):
+                try:
+                    with urllib.request.urlopen(old + 'info', timeout=1) as response:
+                        if json.load(response).get('workbench'):
+                            webbrowser.open(old)
+                            return
+                except (OSError, ValueError):
+                    pass
+        elif show_running_editor(record, app.fp):
+            return
     port = 0
     token = secrets.token_urlsafe(18)
     if resume:
@@ -892,6 +947,7 @@ def serve(
         token = match[2]
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     server.app = app
+    server.workbench_busy = threading.Lock()
     server.token = token
     server.library = Library(library_base or output)
     server.region = region
@@ -902,7 +958,11 @@ def serve(
     def expire():
         while True:
             time.sleep(300)
-            if time.monotonic() - server.active > 4 * 3600 and not app.busy.locked():
+            if (
+                time.monotonic() - server.active > 4 * 3600
+                and not server.workbench_busy.locked()
+                and (app is None or not app.busy.locked())
+            ):
                 server.shutdown()
                 return
 
@@ -912,7 +972,7 @@ def serve(
     if sys.stdout:
         print(url, flush=True)
     if open_browser:
-        webbrowser.open(url + '#parts')
+        webbrowser.open(url if empty else url + '#parts')
     server.serve_forever()
 
 
@@ -921,6 +981,7 @@ if __name__ == '__main__':
     a.add_argument('--model', type=Path, default=EX / 'model-205420')
     a.add_argument('--np', type=Path, default=EX / 'np-205420')
     a.add_argument('--model-only', action='store_true')
+    a.add_argument('--empty', action='store_true', help='先打开空白工作台，在页面中选择模型')
     a.add_argument('--output', type=Path, default=ROOT / '改模输出/可视化编辑')
     a.add_argument('--open', action='store_true')
     a.add_argument('--info-file')
@@ -939,4 +1000,5 @@ if __name__ == '__main__':
         x.library_base,
         x.region,
         x.seed_actor_draft,
+        empty=x.empty,
     )

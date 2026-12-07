@@ -59,8 +59,15 @@ async function state(page) {
       if (mode === 'parts' || mode === 'bone') {
         // Pick another list entry and move the clock, then look again. Selecting resets the
         // view, which is fitted to the pose on the next frame, so let that frame happen first.
-        await page.selectOption('#assets', { index: 3 });
-        await page.dispatchEvent('#assets', 'change');
+        if (mode === 'bone' && await page.locator('#boneTree').count()) {
+          const token = await page.$eval('#assets', e => e.options[3].value);
+          await page.locator('#filter').fill(token.split('/')[0]);
+          await page.locator('#boneTree button[data-channel="' + token + '"]').click();
+          await page.locator('#filter').fill('');
+        } else {
+          await page.selectOption('#assets', { index: 3 });
+          await page.dispatchEvent('#assets', 'change');
+        }
         await settle(page);
         await page.$eval('#time', el => {
           el.value = String(Number(el.max || 1) / 3);

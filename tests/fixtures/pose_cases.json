@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "requiredGroups": [
+    "A01",
+    "A02",
+    "A03",
+    "A04",
+    "A05",
+    "A06",
+    "A07",
+    "A08",
+    "A09",
+    "A10",
+    "B01",
+    "B02",
+    "C01",
+    "C02",
+    "C03"
+  ],
+  "clip": "wait",
+  "preferredSparseBone": "b0253_joint_shoulder_L_K",
+  "numericTolerance": 0.001,
+  "timeTolerance": 0.000001
+}

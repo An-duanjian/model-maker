@@ -2,6 +2,7 @@ const $ = id => document.getElementById('library' + id),
   status = t => {
     $('Status').textContent = t;
   };
+const workbench = document.body.dataset.workbench === 'true';
 let data = null,
   version = 0,
   opening = false,
@@ -130,7 +131,8 @@ async function showLibrary(scene) {
   }
 }
 $('').onclick = () => showLibrary(false);
-document.getElementById('currentScene').onclick = () => showLibrary(true);
+const currentScene = document.getElementById('currentScene');
+if (currentScene) currentScene.onclick = () => showLibrary(true);
 $('Close').onclick = () => $('Dialog').close();
 $('Dialog').addEventListener('cancel', e => {
   if (opening) e.preventDefault();
@@ -172,7 +174,7 @@ $('Open').onclick = async () => {
   opening = true;
   let tab = null;
   try {
-    tab = window.open('about:blank', '_blank');
+    tab = workbench ? null : window.open('about:blank', '_blank');
     if (tab) {
       tab.opener = null;
       tab.document.title = '正在准备角色模型';
@@ -220,7 +222,9 @@ $('Open').onclick = async () => {
       (result.downloaded ? 'Toolbox 下载及校验完成。' : '已复用本地缓存。') +
         ' 点击下方链接进入；原页面和未保存的编辑会保留。',
     );
-    if (tab && !tab.closed) {
+    if (workbench) {
+      location.assign(next.href);
+    } else if (tab && !tab.closed) {
       tab.location.replace(next.href);
       status(
         (result.downloadedDependencies?.length

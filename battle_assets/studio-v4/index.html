@@ -41,6 +41,8 @@
           placeholder="按名称筛选…"
           autocomplete="off"
         /><select id="assets" size="12" aria-label="资源列表"></select>
+        <nav id="boneTree" aria-label="骨骼通道树" hidden></nav>
+        <small id="boneLegend" hidden>◆ 关键帧数 · 🔒 只读／不可写</small>
         <div id="count"></div>
       </aside>
       <section class="center">
@@ -58,17 +60,35 @@
               title="选中骨骼后，拖外圈旋转、拖中心十字移动整根骨骼"
             >
               姿势</button
+            ><button
+              id="onionSkin"
+              hidden
+              aria-pressed="false"
+              title="选中骨及子骨部件的前后 3 帧轮廓：青色为过去，橙色为未来；仅供预览"
+            >
+              洋葱皮</button
+            ><button id="boneLines" hidden aria-pressed="false">显示骨架</button
+            ><button
+              id="panView"
+              aria-pressed="false"
+              title="开启后左键拖动平移预览；也可右键／中键或空格＋左键拖动。仅调整取景，不修改模型。"
+            >
+              平移</button
             ><button id="fit" title="还原缩放与平移">适应画面</button>
           </div>
         </div>
         <div id="scene" hidden>
-          <canvas id="film"></canvas><video id="reference" playsinline muted hidden></video
+          <canvas id="film" tabindex="0" aria-label="演出预览：拖动平移，滚轮缩放"></canvas
+          ><video id="reference" playsinline muted hidden></video
           ><small id="refTag" hidden>原录像 · 仅供对时</small><output id="caption"></output>
         </div>
         <div class="stage" id="stage">
           <canvas id="gl" aria-hidden="true"></canvas
           ><canvas id="view" aria-label="直接编辑视图" tabindex="0"></canvas>
           <div id="stamp"></div>
+          <div id="onionLegend" hidden>
+            <span>青：前 3 帧</span> · <span>橙：后 3 帧</span> · 选中骨分支
+          </div>
         </div>
         <div id="transport" hidden>
           <button id="play">播放</button
@@ -93,7 +113,11 @@
     </main>
     <section id="curveBox" aria-label="骨骼动画时间轴" hidden>
       <div class="dock-head">
-        <div class="dock-name"><strong>关键帧曲线</strong><span id="channelLabel"></span></div>
+        <div class="dock-name"><strong>时间编辑</strong><span id="channelLabel"></span></div>
+        <div id="timelineViews" role="group" aria-label="时间编辑视图">
+          <button id="sheetMode" aria-pressed="false">摄影表</button
+          ><button id="curveMode" aria-pressed="true">曲线</button>
+        </div>
         <div id="dockTransport"></div>
         <div class="dock-actions">
           <button id="prevKey" title="上一关键帧（←）" aria-label="上一关键帧">上一点</button
@@ -109,6 +133,15 @@
         tabindex="0"
         aria-describedby="curveHelp"
       ></canvas>
+      <div id="sheetViewport" hidden>
+        <div id="sheetLabels" aria-label="当前骨骼通道"></div>
+        <canvas
+          id="sheet"
+          tabindex="0"
+          aria-label="当前骨骼摄影表：上下换通道，左右选点，横拖菱形改时间"
+          aria-describedby="curveHelp"
+        ></canvas>
+      </div>
       <div id="windowNav">
         <span>全段概览</span><canvas id="navigator" aria-label="拖动亮色窗口平移时间轴"></canvas
         ><output id="windowRange"></output>
@@ -116,7 +149,7 @@
       <div class="dock-note">
         <span id="curveReadout"></span
         ><span id="curveHelp"
-          >滚轮缩放 · 拖标尺定位 · 拖圆点改值或时间 · 双击加点 · Delete 删点</span
+          >拖空白框选 · Shift 增减 · 拖圆点改值/时间 · 双击加点 · Ctrl+A/C/V · Delete</span
         >
       </div>
     </section>
@@ -165,6 +198,33 @@
         ><button id="libraryClose">关闭</button>
       </div>
       <a id="libraryLink" hidden target="_blank" rel="noopener">进入已准备好的模型编辑器 ↗</a>
+    </dialog>
+    <dialog id="transferDialog" aria-labelledby="transferTitle">
+      <h2 id="transferTitle">复制与左右镜像</h2>
+      <p id="transferSource"></p>
+      <div class="transfer-fields">
+        <label
+          >方式<select id="transferMode">
+            <option value="copy">本地曲线复制 · 当前通道</option>
+            <option value="mirror">左右镜像 · 草稿改动差量</option>
+          </select></label
+        >
+        <label>目标动作<select id="transferClip"></select></label>
+        <label>目标骨骼<select id="transferBone"></select></label>
+        <label
+          >时间映射<select id="transferTiming">
+            <option value="fit">按通道首尾比例适配目标</option>
+            <option value="seconds">保留秒数 · 首尾须一致</option>
+          </select></label
+        >
+      </div>
+      <p id="transferStatus" role="status"></p>
+      <canvas id="transferPlot" hidden aria-label="目标曲线复制前后对照"></canvas>
+      <div class="transfer-actions">
+        <button id="transferPreview">生成预览</button
+        ><button id="transferApply" class="primary" disabled>应用复制</button
+        ><button id="transferClose">取消</button>
+      </div>
     </dialog>
     <dialog id="result">
       <div class="label">本地输出</div>

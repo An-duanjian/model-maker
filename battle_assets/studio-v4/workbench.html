@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>FGO · 空白工作台</title>
+    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="workbench.css" />
+  </head>
+  <body class="workbench" data-workbench="true">
+    <header>
+      <div class="brand">
+        <span class="mark">F</span>
+        <div>
+          <small>BATTLE ASSET STUDIO</small>
+          <h1>战斗美术编辑器</h1>
+        </div>
+      </div>
+      <div class="actions">
+        <span class="empty-tag">尚未加载模型</span>
+        <button disabled title="打开模型后可用">保存草稿</button>
+        <button disabled title="打开模型后可用">导出候选包</button>
+      </div>
+    </header>
+    <main class="workbench-main">
+      <section class="welcome" aria-labelledby="welcomeTitle">
+        <small>开始编辑</small>
+        <h2 id="welcomeTitle">打开模型，从这里开始</h2>
+        <p>选择已有工程，或将原始角色模型包导入为可编辑工程。</p>
+        <div class="empty-stage" aria-label="空白编辑区">
+          <div>
+            <strong>空白工作台</strong>
+            <p>加载模型后，启用部件、贴图、网格与骨骼动画编辑。</p>
+          </div>
+        </div>
+        <section class="library-card" aria-labelledby="catalogTitle">
+          <div>
+            <h2 id="catalogTitle">从模型库加载</h2>
+            <p>连接本机 FGOAssetToolBox，查找国服或日服模型。首次使用需设置 Toolbox 目录。</p>
+          </div>
+          <button id="library">打开模型库</button>
+        </section>
+      </section>
+      <section class="open-panel" aria-labelledby="localTitle">
+        <h2 id="localTitle">本地模型</h2>
+        <div class="open-modes" role="tablist" aria-label="本地打开方式">
+          <button id="projectMode" role="tab" aria-selected="true" aria-controls="localForm">
+            打开工程
+          </button>
+          <button
+            id="bundleMode"
+            role="tab"
+            aria-selected="false"
+            aria-controls="localForm"
+            tabindex="-1"
+          >
+            导入模型包
+          </button>
+        </div>
+        <form id="localForm" aria-labelledby="projectMode">
+          <p id="pathHelp">选择包含 mapping.json 和 editable 文件夹的角色工程。</p>
+          <label for="modelPath" id="modelLabel">角色工程文件夹</label>
+          <div class="path-row">
+            <input
+              id="modelPath"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              aria-describedby="pathHelp"
+              placeholder="选择文件夹，或粘贴完整路径"
+            /><button type="button" id="chooseModel">浏览…</button>
+          </div>
+          <div id="npGroup">
+            <label class="np-toggle"
+              ><input type="checkbox" id="withNp" /> 同时打开宝具／镜头工程</label
+            >
+            <div id="npFields" hidden>
+              <label for="npPath">宝具工程文件夹</label>
+              <div class="path-row">
+                <input
+                  id="npPath"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="包含 edit.json 和 source 文件夹"
+                /><button type="button" id="chooseNp">浏览…</button>
+              </div>
+            </div>
+          </div>
+          <button id="openProject" class="primary" type="submit">打开工程</button>
+          <p id="openStatus" role="status" aria-live="polite">选择模型前也可直接使用模型库。</p>
+        </form>
+        <div class="output-note">
+          <strong>独立保存编辑结果</strong>
+          <p>原始资源保持不变。导入工程、草稿与候选资源写入：</p>
+          <code id="outputPath">正在读取输出目录…</code>
+        </div>
+      </section>
+    </main>
+    <footer><b>未加载模型</b><span>打开或导入后进入编辑器</span></footer>
+    <!-- model-library-dialog -->
+    <script type="module" src="workbench.js"></script>
+    <script type="module" src="library.js"></script>
+  </body>
+</html>

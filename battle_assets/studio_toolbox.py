@@ -278,12 +278,12 @@ class Library:
                     if downloaded_deps:
                         self.download(home, region, downloaded_deps)
                     np, folder = scene_project(folder, source, files, np)
-            if app.model == model and app.np == np and app.output.parent.parent == out:
+            if app and app.model == model and app.np == np and app.output.parent.parent == out:
                 url = current_url
             else:
                 seed = (
                     app.output / 'draft.json'
-                    if roles and app.model == model and app.output.parent.parent == out
+                    if roles and app and app.model == model and app.output.parent.parent == out
                     else None
                 )
                 url = self.session(
@@ -306,7 +306,7 @@ class Library:
                 'downloadedDependencies': downloaded_deps,
             }
 
-    def session(self, folder, model, np, out, region, n, digest, seed=None):
+    def session(self, folder, model, np, out, region, n, digest, seed=None, project=None):
         record = folder / 'session.txt'
         if record.exists():
             old = record.read_text('utf8').strip()
@@ -318,6 +318,7 @@ class Library:
                         info.get('partAuthoring')
                         and info.get('toolboxRegion') == region
                         and info.get('sourceSHA256') == digest
+                        and (project is None or info.get('project') == project)
                     ):
                         return old
                 except (OSError, ValueError):
@@ -336,11 +337,11 @@ class Library:
             str(out),
             '--library-base',
             str(self.base),
-            '--region',
-            region,
             '--info-file',
             str(ready),
         ] + (['--np', str(np)] if np else ['--model-only'])
+        if region:
+            args.extend(['--region', region])
         if seed:
             args.extend(['--seed-actor-draft', str(seed)])
         with log.open('w', encoding='utf8') as err:

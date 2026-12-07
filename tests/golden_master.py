@@ -689,37 +689,9 @@ def check_key_lists(results: dict, code: Path, out: Path) -> None:
     before = json.loads((source_export / 'editable/character.json').read_text('utf8'))
     after = json.loads((work / 'export/editable/character.json').read_text('utf8'))
 
-    def expected(tok):
-        ed = edits.get(tok)
-        if isinstance(ed, list):
-            return [{'time': t, 'value': v} for t, v in ed], 'value', 0
-        ls, f, default = getkeys(st.doc, clip, tok)
-        if isinstance(ed, dict):
-            ls = [dict(k, **{f: ed[str(i)]}) if str(i) in ed else k for i, k in enumerate(ls)]
-        return ls, f, default
-
-    def error(a, b, times):
-        return max(abs(timeline_value(a[0], t, a[1], a[2]) - timeline_value(b[0], t, b[1], b[2]))
-                   for t in times)
-
+    from animation_assertions import key_list_report
     times = sample_times(st.mapping['animations'][clip]['duration'], st.mapping['samplingFps'])
-    bones = {tok.split('/')[0] for tok in edits}
-    report = {'export': r['code'], 'edited': {}, 'neighbours': {}, 'changed_elsewhere': []}
-    for tok in sorted(st.mapping['animations'][clip]['channels']):
-        if tok.split('/')[0] in bones:
-            e = round(error(getkeys(after, clip, tok), expected(tok), times), 4)
-            if tok in edits:  # and how far the edit moved the curve, to show it is not empty
-                report['edited'][tok] = [e, round(error(expected(tok), getkeys(st.doc, clip, tok), times), 4)]
-            else:
-                report['neighbours'][tok] = e
-    for name, a in before['animations'].items():
-        for b, ts in a['bones'].items():
-            for kind, keys in ts.items():
-                if not (name == clip and b in bones) and after['animations'][name]['bones'][b][kind] != keys:
-                    report['changed_elsewhere'].append(f'{name}/{b}/{kind}')
-    report['ok'] = (r['code'] == 0 and not report['changed_elsewhere']
-                    and all(e < 1e-3 and size > 0.01 for e, size in report['edited'].values())
-                    and all(e < 1e-3 for e in report['neighbours'].values()))
+    report = key_list_report(st, clip, edits, before, after, times, r['code'])
     results['keylists.export_again'] = report
 
 

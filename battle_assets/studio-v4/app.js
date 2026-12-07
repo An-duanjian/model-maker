@@ -1,4 +1,6 @@
 import { renderer, bonesAt, skinned, clamp, sample } from './render.js';
+import { sameKeys, valueKeys, shiftKeys, smoothKeys, pasteKeys } from './key_batch.js';
+import { mirrorCandidates, planTransfer, transferSample } from './key_transfer.js';
 const $ = id => document.getElementById(id),
   el = (name, txt) =>
     Object.assign(document.createElement(name), txt === undefined ? {} : { textContent: txt }),
@@ -25,7 +27,8 @@ const api = async (path, body) => {
 };
 const view = $('view'),
   g = view.getContext('2d'),
-  wc = $('gl');
+  wc = $('gl'),
+  filmCanvas = $('film');
 let gpu;
 try {
   gpu = renderer(wc);
@@ -41,17 +44,38 @@ let I,
   id = '',
   clipName = '',
   keyNo = 0,
+  keySelection = null,
+  keyClipboard = null,
+  batchOffset = 0,
+  batchFrames = 0,
+  batchFactor = 1,
+  batchPivot = 0,
+  batchOpen = false,
+  originalCurve = true,
   vertex = 0,
   brush = 14,
   color = '#e45574',
   erase = false,
   plane = 'ZY',
   boneLines = false,
+  onionSkin = false,
+  timelineView = 'curve',
+  treeContext = [],
+  treeSelected = null,
+  sheetContext = '',
+  sheetGeometry = null,
+  sheetGesture = null,
+  motionOpen = false,
   posing = false,
   wire = true,
   t = 0,
   playing = false,
   cam = null,
+  panTool = false,
+  spaceHeld = false,
+  viewPointer = null,
+  filmGesture = null,
+  filmView = { s: 1, x: 0, y: 0 },
   gesture = null,
   curveDrag = null,
   W = 0,
@@ -145,11 +169,540 @@ function stop() {
   playRevision++;
   set('play', '播放');
   if (was && mode === 'bone' && C()?.channels[id]) {
-    keyNo = nearestKey();
+    followKey(nearestKey());
     inspect();
     drawSoon();
   }
 }
+
+// View state is deliberately separate from D: navigation, folding and onion skin never edit a draft.
+function channelName(token) {
+  const [, kind, axis] = token.split('/');
+  return (
+    ({ rotate: '旋转', translate: '位移', scale: '缩放', shear: '斜切' }[kind] ?? kind) +
+    (axis === 'value' ? '' : ' ' + axis.toUpperCase())
+  );
+}
+function boneChannels(bone) {
+  const result = new Set(Object.keys(C()?.channels ?? {}).filter(k => k.startsWith(bone + '/')));
+  // Tracks absent from the writable map remain visible, but never become edit targets.
+  for (const [kind, keys] of Object.entries(C()?.tracks[bone] ?? {})) {
+    if (!Array.isArray(keys) || !keys.length) continue;
+    for (const axis of ['value', 'x', 'y']) {
+      if (!keys.some(k => typeof k[axis] === 'number')) continue;
+      const split = kind.match(/^(translate|scale|shear)([xy])$/);
+      result.add(bone + '/' + (split ? split[1] + '/' + split[2] : kind + '/' + axis));
+    }
+  }
+  return [...result];
+}
+function channelCount(token) {
+  if (C()?.channels[token]) return keysOf(token).length;
+  const [bone, kind, axis] = token.split('/'),
+    tr = C()?.tracks[bone] ?? {};
+  return (tr[kind + axis] ?? tr[kind] ?? []).length;
+}
+function displayedKeys(token) {
+  if (C()?.channels[token]) return token === id ? liveKeys() : keysOf(token);
+  const [bone, kind, axis] = token.split('/'),
+    tr = C()?.tracks[bone] ?? {},
+    split = tr[kind + axis];
+  return (split ?? tr[kind] ?? []).map(k => [k.time ?? 0, k[split ? 'value' : axis]]);
+}
+function chooseBoneChannel(token) {
+  if (!C()?.channels[token]) return;
+  if (![...$('assets').options].some(o => o.value === token)) {
+    $('filter').value = '';
+    list(token);
+  }
+  $('assets').value = token;
+  return select(token, false);
+}
+function toolDetails(start, label, open = false) {
+  const tool = $('tools'),
+    details = el('details');
+  details.className = 'bone-details';
+  details.open = open;
+  details.append(el('summary', label), ...Array.from(tool.children).slice(start));
+  tool.append(details);
+  return details;
+}
+function renderBoneTree() {
+  if (!pose || !C()) return;
+  const q = $('filter').value.toLowerCase(),
+    signature = [C(), D.keys[clipName], q, area],
+    tree = $('boneTree');
+  const changed = signature.some((v, i) => v !== treeContext[i]);
+  if (changed) {
+    const folded = new Map(
+      [...tree.querySelectorAll('details')].map(e => [e.dataset.node, e.open]),
+    );
+    treeContext = signature;
+    tree.replaceChildren();
+    const groups = new Map();
+    let total = 0,
+      writable = 0;
+    for (const bone of pose.bones) {
+      const group = pose.groups[bone.name] ?? '其他';
+      if (area && area !== group) continue;
+      let channels = boneChannels(bone.name);
+      const matches = s => s.toLowerCase().includes(q);
+      if (q && !matches(boneLabel(bone.name) + ' ' + bone.name))
+        channels = channels.filter(k => matches(k + ' ' + channelName(k)));
+      if (!channels.length && (q || boneChannels(bone.name).length)) continue;
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push({ bone, channels });
+      total++;
+      writable += channels.filter(k => C().channels[k]).length;
+    }
+    const chosen = id.split('/')[0];
+    for (const [group, bones] of groups) {
+      const section = el('details'),
+        heading = el('summary', group + ' · ' + bones.length);
+      section.className = 'bone-group';
+      section.dataset.node = 'group:' + group;
+      section.open = q
+        ? true
+        : (folded.get(section.dataset.node) ?? bones.some(x => x.bone.name === chosen));
+      section.append(heading);
+      for (const { bone, channels } of bones) {
+        const branch = el('details'),
+          label = el('summary', short(bone.name));
+        branch.className = 'bone-node';
+        branch.dataset.node = bone.name;
+        branch.open = q ? true : (folded.get(bone.name) ?? bone.name === chosen);
+        label.title = bone.name;
+        branch.append(label);
+        const populate = () => {
+          if (branch.childElementCount > 1) return;
+          if (!channels.length) {
+            branch.append(el('small', '无动作通道'));
+            return;
+          }
+          for (const token of channels) {
+            const editable = !!C().channels[token],
+              button = el('button');
+            button.type = 'button';
+            button.dataset.channel = token;
+            button.disabled = !editable;
+            button.title = token + (editable ? '' : ' · 当前工程只读／不可写');
+            button.append(
+              el('span', (editable ? '' : '🔒 ') + channelName(token)),
+              el('small', '◆' + channelCount(token)),
+            );
+            button.onclick = () => {
+              chooseBoneChannel(token);
+            };
+            branch.append(button);
+          }
+        };
+        branch.ontoggle = () => {
+          if (branch.open) {
+            populate();
+            markTreeSelection();
+          }
+        };
+        if (branch.open) populate();
+        section.append(branch);
+      }
+      tree.append(section);
+    }
+    if (!total) tree.append(el('p', '没有匹配的骨骼或通道'));
+    tree.dataset.count = total + ' 根骨骼 · ' + writable + ' 条可写通道';
+  }
+  set('count', tree.dataset.count ?? '');
+  if (treeSelected !== id || changed) {
+    const branch = [...tree.querySelectorAll('.bone-node')].find(
+      e => e.dataset.node === id.split('/')[0],
+    );
+    if (branch && treeSelected !== id) {
+      branch.open = true;
+      branch.parentElement.open = true;
+      branch.ontoggle?.();
+    }
+    markTreeSelection();
+    if (treeSelected !== id)
+      requestAnimationFrame(() => {
+        tree.querySelector('[aria-current="true"]')?.scrollIntoView({ block: 'nearest' });
+      });
+    treeSelected = id;
+  }
+}
+function markTreeSelection() {
+  for (const b of $('boneTree').querySelectorAll('[data-channel]')) {
+    b.setAttribute('aria-current', String(b.dataset.channel === id));
+    b.classList.toggle('edited', !!D.keys[clipName]?.[b.dataset.channel]);
+  }
+}
+$('boneTree').onkeydown = e => {
+  const target = e.target,
+    tree = $('boneTree');
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    const all = [...tree.querySelectorAll('summary,button:not(:disabled)')].filter(
+        n => n.getClientRects().length,
+      ),
+      index = all.indexOf(target),
+      next = all[index + (e.key === 'ArrowDown' ? 1 : -1)];
+    if (next) {
+      e.preventDefault();
+      next.focus();
+    }
+  } else if (e.key === 'ArrowRight' && target.tagName === 'SUMMARY') {
+    e.preventDefault();
+    target.parentElement.open = true;
+  } else if (e.key === 'ArrowLeft') {
+    const detail = target.closest('details');
+    if (detail) {
+      e.preventDefault();
+      detail.open = false;
+      detail.firstElementChild.focus();
+    }
+  }
+};
+function timelineWindow() {
+  const d = clipDuration();
+  set('windowRange', winStart.toFixed(3) + ' – ' + (winStart + winSpan).toFixed(3) + ' s');
+  set('zoomLevel', Number((d / winSpan).toFixed(1)) + '×');
+  $('zoomOut').disabled = $('zoomAll').disabled = winSpan >= d - 1e-8;
+  $('zoomIn').disabled = winSpan <= Math.min(d, Math.max(d / 512, 1 / 120)) + 1e-8;
+  const keys = keysOf();
+  $('prevKey').disabled = !keys.length || t <= keys[0][0] + 1e-7;
+  $('nextKey').disabled = !keys.length || t >= keys.at(-1)[0] - 1e-7;
+  overviewDraw(d);
+}
+function updateTimelineView() {
+  $('curve').hidden = timelineView !== 'curve';
+  $('sheetViewport').hidden = timelineView !== 'sheet';
+  $('sheetMode').setAttribute('aria-pressed', String(timelineView === 'sheet'));
+  $('curveMode').setAttribute('aria-pressed', String(timelineView === 'curve'));
+  set(
+    'curveHelp',
+    timelineView === 'sheet'
+      ? '当前骨骼 · 点击选点 · Shift 多选 · 横拖改时间 · 双击空白加点 · ↑↓ 换通道 · Delete'
+      : '拖空白框选 · Shift 增减 · 拖圆点改值/时间 · 双击加点 · Ctrl+A/C/V · Delete',
+  );
+}
+function switchTimeline(next) {
+  cancelCurveInput();
+  timelineView = next;
+  updateTimelineView();
+  inspect();
+  drawSoon();
+  requestAnimationFrame(() =>
+    $('boneTree').querySelector('[aria-current="true"]')?.scrollIntoView({ block: 'nearest' }),
+  );
+}
+$('sheetMode').onclick = () => switchTimeline('sheet');
+$('curveMode').onclick = () => switchTimeline('curve');
+$('onionSkin').onclick = () => {
+  onionSkin = !onionSkin;
+  $('onionSkin').setAttribute('aria-pressed', String(onionSkin));
+  $('onionSkin').classList.toggle('on', onionSkin);
+  $('onionLegend').hidden = !onionSkin || !C()?.channels[id];
+  drawSoon();
+};
+$('boneLines').onclick = () => {
+  boneLines = !boneLines;
+  $('boneLines').setAttribute('aria-pressed', String(boneLines));
+  $('boneLines').classList.toggle('on', boneLines);
+  set('boneLines', boneLines ? '隐藏骨架' : '显示骨架');
+  drawSoon();
+};
+function drawSheet() {
+  const sheet = $('sheet'),
+    bone = id.split('/')[0],
+    rows = boneChannels(bone),
+    rowHeight = 27,
+    signature = clipName + ':' + bone + ':' + rows.join(','),
+    labels = $('sheetLabels');
+  if (sheetContext !== signature) {
+    sheetContext = signature;
+    labels.replaceChildren(el('span', '当前骨骼 · 时间 s'));
+    for (const token of rows) {
+      const button = el('button', channelName(token));
+      button.dataset.channel = token;
+      button.disabled = !C().channels[token];
+      button.title = token;
+      button.onclick = () => {
+        chooseBoneChannel(token);
+      };
+      labels.append(button);
+    }
+  }
+  for (const button of labels.querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.channel === id));
+    button.textContent =
+      (!C().channels[button.dataset.channel] ? '🔒 ' : '') +
+      channelName(button.dataset.channel) +
+      ' ◆' +
+      channelCount(button.dataset.channel);
+  }
+  sheet.style.height = 24 + Math.max(1, rows.length) * rowHeight + 'px';
+  const [w, h, dpr] = sizeCanvas(sheet);
+  if (!w || !h) return;
+  const ctx = sheet.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  initWindow();
+  timelineWindow();
+  const left = 9,
+    pw = Math.max(1, w - 21),
+    px = s => left + ((s - winStart) / winSpan) * pw;
+  const points = [],
+    data = [];
+  ctx.font = '11px Consolas,monospace';
+  ctx.fillStyle = '#293d45';
+  ctx.fillRect(0, 0, w, 24);
+  const step = niceStep((winSpan * 66) / pw),
+    precision = clamp(-Math.floor(Math.log10(step)), 0, 4);
+  for (
+    let s = Math.ceil(winStart / step - 1e-8) * step;
+    s <= winStart + winSpan + 1e-8;
+    s += step
+  ) {
+    ctx.fillStyle = '#385057';
+    ctx.fillRect(px(s), 24, 1, h - 24);
+    ctx.fillStyle = '#b3cac7';
+    ctx.fillText(s.toFixed(precision), clamp(px(s) + 2, 0, w - 34), 16);
+  }
+  rows.forEach((token, row) => {
+    const active = token === id,
+      ch = C().channels[token],
+      keys = displayedKeys(token),
+      y = 24 + row * rowHeight + rowHeight / 2;
+    if (active) {
+      ctx.fillStyle = '#6eeaff14';
+      ctx.fillRect(0, y - rowHeight / 2, w, rowHeight);
+    }
+    ctx.fillStyle = '#385057';
+    ctx.fillRect(0, y + rowHeight / 2 - 1, w, 1);
+    const selected = active ? new Set(selectedKeys()) : new Set();
+    keys.forEach(([s, v], k) => {
+      if (s < winStart - 1e-8 || s > winStart + winSpan + 1e-8) return;
+      const x = px(s),
+        r = selected.has(k) ? 4.8 : 3.3;
+      ctx.fillStyle = selected.has(k)
+        ? '#ffd17b'
+        : D.keys[clipName]?.[token]
+          ? '#e3aa78'
+          : '#ace4d6';
+      ctx.beginPath();
+      ctx.moveTo(x, y - r);
+      ctx.lineTo(x + r, y);
+      ctx.lineTo(x, y + r);
+      ctx.lineTo(x - r, y);
+      ctx.closePath();
+      ctx.fill();
+      points.push({ token, k, x, y });
+    });
+    data.push({ token, editable: !!ch, count: channelCount(token) });
+  });
+  if (t >= winStart && t <= winStart + winSpan) {
+    ctx.fillStyle = '#ffd17b';
+    ctx.fillRect(px(t), 0, 1.5, h);
+  }
+  sheetGeometry = {
+    clip: clipName,
+    bone,
+    rows: data,
+    points,
+    left,
+    pw,
+    start: winStart,
+    span: winSpan,
+  };
+  sheet.dataset.keyState = JSON.stringify({
+    ...sheetGeometry,
+    channel: id,
+    selected: selectedKeys(),
+    keys: liveKeys(),
+  });
+  set('channelLabel', bone ? short(bone) + ' · ' + rows.length + ' 条通道' : clipName);
+  set(
+    'curveReadout',
+    id ? channelName(id) + ' · 已选 ' + selectedKeys().length + ' 点' : '选择可编辑的骨骼通道',
+  );
+}
+const sheet = $('sheet');
+sheet.onpointerdown = async e => {
+  if (e.button !== 0 || !sheetGeometry || mode !== 'bone') return;
+  const [x, y] = point(e, sheet),
+    z = sheetGeometry;
+  if (z.clip !== clipName || z.bone !== id.split('/')[0]) return;
+  e.preventDefault();
+  stop();
+  sheet.focus({ preventScroll: true });
+  if (y < 24) {
+    setClock(z.start + clamp((x - z.left) / z.pw, 0, 1) * z.span);
+    inspect();
+    drawSoon();
+    return;
+  }
+  const row = z.rows[Math.floor((y - 24) / 27)];
+  if (!row?.editable) return;
+  const hit = z.points
+    .filter(p => p.token === row.token && Math.abs(p.x - x) <= 7)
+    .sort((a, b) => Math.abs(a.x - x) - Math.abs(b.x - x))[0];
+  if (row.token !== id) {
+    await chooseBoneChannel(row.token);
+  }
+  if (!hit) {
+    setClock(z.start + clamp((x - z.left) / z.pw, 0, 1) * z.span);
+    inspect();
+    drawSoon();
+    return;
+  }
+  const keys = keysOf(),
+    selected = new Set(selectedKeys(keys));
+  keyNo = hit.k;
+  if (e.shiftKey) {
+    selected.has(hit.k) ? selected.delete(hit.k) : selected.add(hit.k);
+    selectKeys([...selected], keys);
+  } else if (!selected.has(hit.k)) selectKeys([hit.k], keys);
+  setClock(keys[hit.k][0]);
+  if (!e.shiftKey) {
+    sheetGesture = { pid: e.pointerId, x, clip: clipName, channel: id };
+    sheet.setPointerCapture(e.pointerId);
+    curveDrag = {
+      clip: clipName,
+      channel: id,
+      start: keys,
+      keys: keys.map(k => [...k]),
+      indices: [...selectedKeys(keys)],
+      active: hit.k,
+      span: z.span,
+      pw: z.pw,
+      axis: 'time',
+    };
+  }
+  inspect();
+  drawSoon();
+};
+sheet.onpointermove = e => {
+  const gs = sheetGesture,
+    z = curveDrag;
+  if (!gs || !z || e.pointerId !== gs.pid || gs.clip !== clipName || gs.channel !== id) return;
+  const [x] = point(e, sheet);
+  if (Math.abs(x - gs.x) < 4 || z.indices.some(i => !timeMovable(z.start, i))) return;
+  try {
+    z.keys = shiftKeys(
+      z.start,
+      z.indices,
+      ((x - gs.x) / z.pw) * z.span * C().sampleRate,
+      C().sampleRate,
+    );
+    setClock(z.keys[z.active][0]);
+    updateKeyFields();
+    drawSoon();
+  } catch (e) {
+    error(e);
+  }
+};
+function endSheet(e, cancel) {
+  const gs = sheetGesture,
+    z = curveDrag;
+  if (!gs || gs.pid !== e.pointerId) return;
+  cancelCurveInput();
+  if (!cancel && z && gs.clip === clipName && gs.channel === id) {
+    selectKeys(z.indices, z.keys);
+    putKeys(z.keys);
+  } else {
+    if (z) setClock(z.start[z.active][0]);
+    inspect();
+    drawSoon();
+  }
+}
+sheet.onpointerup = e => endSheet(e, false);
+sheet.onpointercancel = sheet.onlostpointercapture = e => endSheet(e, true);
+sheet.ondblclick = e => {
+  const z = sheetGeometry,
+    [x, y] = point(e, sheet),
+    row = z?.rows[Math.floor((y - 24) / 27)];
+  if (
+    !z ||
+    y < 24 ||
+    row?.token !== id ||
+    !row.editable ||
+    z.points.some(p => p.token === id && Math.abs(p.x - x) < 8)
+  )
+    return;
+  insertKey(z.start + clamp((x - z.left) / z.pw, 0, 1) * z.span);
+};
+sheet.onwheel = e => {
+  const z = sheetGeometry;
+  if (!z || sheetGesture) return;
+  e.preventDefault();
+  const [x] = point(e, sheet),
+    r = clamp((x - z.left) / z.pw, 0, 1),
+    delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 200 : 1);
+  if (e.ctrlKey || e.metaKey)
+    zoomWindow(Math.exp(clamp(delta * 0.0025, -2, 2)), winStart + r * winSpan, r);
+  else if (e.shiftKey) panWindow(winStart + ((e.deltaX || delta) / z.pw) * winSpan);
+  else $('sheetViewport').scrollTop += delta;
+};
+sheet.onkeydown = e => {
+  if (mode !== 'bone' || !C()?.channels[id]) return;
+  if (e.key === 'Escape' && sheetGesture) {
+    e.preventDefault();
+    endSheet({ pointerId: sheetGesture.pid }, true);
+    return;
+  }
+  if (sheetGesture) return;
+  if ((e.ctrlKey || e.metaKey) && ['a', 'c', 'v'].includes(e.key.toLowerCase())) {
+    e.preventDefault();
+    const k = e.key.toLowerCase();
+    if (k === 'a') {
+      selectKeys(keysOf().map((_, i) => i));
+      inspect();
+      drawSoon();
+    } else if (k === 'c') copySelected();
+    else pasteSelected();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (['ArrowUp', 'ArrowDown'].includes(e.key)) {
+    e.preventDefault();
+    const rows = boneChannels(id.split('/')[0]).filter(k => C().channels[k]),
+      n = rows.indexOf(id) + (e.key === 'ArrowDown' ? 1 : -1);
+    if (rows[n]) {
+      chooseBoneChannel(rows[n]);
+    }
+    return;
+  }
+  if (['Delete', 'Insert', 'ArrowLeft', 'ArrowRight', ' ', '+', '=', '-', 'Home'].includes(e.key)) {
+    e.preventDefault();
+    if (e.key === 'Delete') deleteSelected();
+    else if (e.key === 'Insert') insertKey(t);
+    else if (e.key === ' ') $('play').click();
+    else if (e.key.startsWith('Arrow')) stepKey(e.key === 'ArrowLeft' ? -1 : 1);
+    else zoomWindow(e.key === 'Home' ? Infinity : e.key === '-' ? 2 : 0.5);
+  }
+};
+function onionFrames(tr) {
+  const bone = id.split('/')[0],
+    names = new Set([bone]);
+  for (const b of pose.bones) if (names.has(b.parent)) names.add(b.name);
+  const frames = [];
+  for (const delta of [-3, 3]) {
+    const time = clamp(t + delta / C().sampleRate, 0, C().duration);
+    if (Math.abs(time - t) < 1e-7) continue;
+    const parts = costume(bonesAt(pose, tr, time), clipName, time)
+      .filter(p => names.has(p.anchor) && p.opacity !== 0)
+      .map(p => ({ name: p.name, xy: Array.from(p.xy), tr: p.tr }));
+    frames.push({ time, parts });
+  }
+  view.dataset.onionState = JSON.stringify({
+    clip: clipName,
+    bone,
+    time: t,
+    frames: frames.map(f => ({
+      time: f.time,
+      parts: f.parts.map(p => ({ name: p.name, point: p.xy.slice(0, 2) })),
+    })),
+  });
+  return frames;
+}
+
 function options() {
   if (mode === 'parts')
     return [
@@ -202,6 +755,8 @@ function options() {
       i,
       boneLabel(i.split('/')[0]) +
         ' · ' +
+        channelName(i) +
+        ' · ' +
         i.split('/').slice(1).join('/') +
         (!C().channels[i].whole && C().channels[i].times.length >= 3 ? ' · 可塑' : ''),
     ]);
@@ -213,6 +768,7 @@ function list(prefer) {
   id = arr.some(([k]) => k === prefer) ? prefer : (arr[0]?.[0] ?? '');
   $('assets').value = id;
   set('count', `${arr.length} 项`);
+  if (mode === 'bone') renderBoneTree();
 }
 function field(label, value, fn, { type = 'number', choices, step = 'any', name } = {}) {
   let l = el('label');
@@ -304,12 +860,15 @@ function commitDraft(next) {
   drawSoon();
 }
 async function undoRedo(back) {
+  cancelCurveInput();
+  if (gesture?.op === 'pose' || gesture?.op === 'gizmo') endGesture(true);
   let a = back ? undo : redo,
     b = back ? redo : undo;
   if (!a.length) return;
   let old = D;
   b.push(D);
   D = a.pop();
+  keySelection = null;
   lastTracks = null;
   badges();
   for (let k of Object.keys(I.textures))
@@ -343,6 +902,7 @@ async function imageFor(i, force = false) {
 }
 async function select(v, fit = true) {
   cancelCurveInput();
+  endViewInput(null, true);
   id = v;
   anchor = '';
   if (fit) cam = null;
@@ -364,9 +924,18 @@ async function select(v, fit = true) {
   drawSoon();
 }
 async function changeMode(m) {
+  endViewInput(null, true);
+  endFilmInput(null, true);
+  filmView = { s: 1, x: 0, y: 0 };
   authorPick = null;
   $('newPart').hidden = m !== 'parts' || !I?.partAuthoring;
   $('poseMode').hidden = m !== 'bone';
+  $('panView').hidden = $('panView').disabled = m === 'bone';
+  if (m === 'bone') {
+    panTool = false;
+    $('panView').setAttribute('aria-pressed', 'false');
+    $('panView').classList.remove('on');
+  }
   autoFrame = true;
   const seq = ++rev;
   stop();
@@ -387,7 +956,15 @@ async function changeMode(m) {
   $('curveBox').hidden = m !== 'bone';
   set('fit', ['bone', 'parts'].includes(m) ? '显示全身' : '适应画面');
   set('kind', modes[m][1]);
-  set('hint', modes[m][3]);
+  set(
+    'hint',
+    modes[m][3] +
+      (m === 'bone'
+        ? ' 左键仅编辑骨骼；取景平移仅限右键／中键，滚轮缩放。空格／Alt＋左拖不响应；不修改动画坐标。'
+        : ' 预览平移：右键／中键拖动，空格＋左键，或开启「平移」后左拖；滚轮缩放。') +
+      (['np', 'shot', 'cam'].includes(m) ? ' 上方演出画面可直接左拖；仅调整预览取景。' : ''),
+  );
+  previewCursors();
   set('toolTitle', modes[m][2]);
   for (let b of $('tabs').children) b.classList.toggle('active', b.dataset.mode === m);
   if (['bone', 'parts', 'shot', 'np', 'cam'].includes(m)) {
@@ -441,6 +1018,7 @@ function inspect() {
   if (!I) return;
   let tool = $('tools');
   tool.replaceChildren();
+  if (mode === 'bone') renderBoneTree();
   $('curveBox').hidden = mode !== 'bone';
   set('title', id ? ($('assets').selectedOptions[0]?.textContent ?? id) : '没有匹配的资源');
   if (!id) {
@@ -535,8 +1113,11 @@ function inspect() {
   if (mode === 'bone' && C()) {
     let ch = C().channels[id];
     if (!ch) return;
-    if (posing) poseTools();
-    motionTools(ch);
+    set('toolTitle', '关键帧');
+    const context = el('div', boneLabel(id.split('/')[0]) + ' · ' + channelName(id));
+    context.className = 'bone-context';
+    tool.append(context);
+    const fieldsStart = tool.children.length;
     let keys = keysOf();
     keyNo = clamp(keyNo, 0, keys.length - 1);
     field(
@@ -545,26 +1126,45 @@ function inspect() {
       v => {
         stop();
         keyNo = +v;
+        selectKeys([keyNo]);
         setClock(keys[keyNo][0]);
         inspect();
         drawSoon();
       },
       { choices: keys.map(([x], i) => [String(i), `${i + 1} · ${x.toFixed(3)} s`]) },
     );
-    field('关键帧值', fr(keys[keyNo][1]), v => setKey(keyNo, v));
+    field('关键帧值', fr(keys[keyNo][1]), v => {
+      selectKeys([keyNo]);
+      setKey(keyNo, v);
+    });
     let rate = C().sampleRate;
     if (!ch.whole) {
       field('关键帧时间 / 帧', fr(keys[keyNo][0] * rate), v => moveKey(keyNo, v / rate), {
         step: '1',
       });
+    }
+    const keyFields = el('div');
+    keyFields.className = 'key-fields';
+    keyFields.append(...Array.from(tool.children).slice(fieldsStart));
+    tool.append(keyFields);
+    if (!ch.whole) {
+      const actionsStart = tool.children.length;
       btn('在播放位置加关键帧', () => insertKey(t));
       btn('删除当前关键帧', () => deleteKey(keyNo));
+      const actions = el('div');
+      actions.className = 'key-actions';
+      actions.append(...Array.from(tool.children).slice(actionsStart));
+      tool.append(actions);
     }
-    btn(boneLines ? '隐藏骨架' : '显示骨架', () => {
-      boneLines = !boneLines;
-      inspect();
-      drawSoon();
-    });
+    btn('复制／镜像到其他骨骼或动作', openTransfer);
+    batchTools(ch);
+    if (posing) poseTools();
+    const motionStart = tool.children.length;
+    motionTools(ch);
+    const motion = toolDetails(motionStart, '运动工具与说明', motionOpen);
+    motion.ontoggle = () => {
+      motionOpen = motion.open;
+    };
     memo(
       ch.whole
         ? '此通道仅支持整条等量平移；调整一点会同步偏移其余关键帧。'
@@ -796,8 +1396,8 @@ function liveLists() {
 }
 // D.keys with channel tok of this clip set to keys, in the smallest draft form: no entry
 // for the original keys, key numbers when only values changed, else the full list.
-function withKeys(all, tok, keys) {
-  let ch = C().channels[tok],
+function withKeys(all, tok, keys, name = clipName) {
+  let ch = clips[name].channels[tok],
     same = keys.length === ch.times.length && keys.every(([s], i) => s === ch.times[i]),
     ed = keys;
   if (same) {
@@ -806,15 +1406,305 @@ function withKeys(all, tok, keys) {
       if (v !== ch.values[i]) ed[i] = v;
     });
   }
-  let edits = { ...all[clipName] };
+  let edits = { ...all[name] };
   all = { ...all };
   if (same && !Object.keys(ed).length) delete edits[tok];
   else edits[tok] = ed;
-  if (Object.keys(edits).length) all[clipName] = edits;
-  else delete all[clipName];
+  if (Object.keys(edits).length) all[name] = edits;
+  else delete all[name];
   return all;
 }
+
+// Transfers are planned against a fixed draft snapshot and committed as one undo step.
+let transfer = null,
+  transferRevision = 0;
+function invalidateTransfer(message = '选择目标后生成预览。') {
+  transferRevision++;
+  if (transfer) transfer.preview = null;
+  $('transferApply').disabled = true;
+  $('transferPlot').hidden = true;
+  delete $('transferDialog').dataset.preview;
+  set('transferStatus', message);
+}
+function transferValue(tr, token, time) {
+  const [bone, kind, axis] = token.split('/'),
+    ts = tr[bone] ?? {},
+    split = ts[kind + axis];
+  return transferSample(split ?? ts[kind], time, split ? 'value' : axis, kind === 'scale' ? 1 : 0);
+}
+function transferFrame(name, boneName, time, tr, matrices) {
+  const bone = pose.bones.find(b => b.name === boneName),
+    index = pose._idx ?? Object.fromEntries(pose.bones.map((b, i) => [b.name, i])),
+    parent = matrices[index[bone.parent]] ?? [1, 0, 0, 1, 0, 0],
+    value = (kind, axis, original = false) =>
+      transferValue(original ? clips[name].tracks : tr, boneName + '/' + kind + '/' + axis, time),
+    sx = (bone.scaleX ?? 1) * value('scale', 'x'),
+    rotation = (bone.rotation || 0) + value('rotate', 'value'),
+    shearX = (bone.shearX || 0) + value('shear', 'x'),
+    shearY = (bone.shearY || 0) + value('shear', 'y'),
+    a = ((rotation + shearX) * Math.PI) / 180,
+    b = ((rotation + 90 + shearY) * Math.PI) / 180,
+    x = [Math.cos(a) * (bone.scaleX ?? 1), Math.sin(a) * (bone.scaleX ?? 1)],
+    y = [Math.cos(b) * (bone.scaleY ?? 1), Math.sin(b) * (bone.scaleY ?? 1)];
+  return {
+    parent,
+    angle:
+      Math.abs(sx) < 1e-8
+        ? NaN
+        : (bone.rotation || 0) + value('rotate', 'value', true) + shearX + (sx < 0 ? 180 : 0),
+    basis: [
+      parent[0] * x[0] + parent[1] * x[1],
+      parent[0] * y[0] + parent[1] * y[1],
+      parent[2] * x[0] + parent[3] * x[1],
+      parent[2] * y[0] + parent[3] * y[1],
+    ],
+  };
+}
+async function transferTargets() {
+  invalidateTransfer('正在读取目标动作…');
+  const context = transfer,
+    seq = transferRevision,
+    name = $('transferClip').value;
+  $('transferBone').replaceChildren();
+  $('transferPreview').disabled = true;
+  try {
+    const clip = clips[name] ?? (await api('clip?id=' + encodeURIComponent(name)));
+    clips[name] = clip;
+    if (transfer !== context || seq !== transferRevision) return;
+    const [bone, kind, axis] = context.token.split('/'),
+      mirror = $('transferMode').value === 'mirror',
+      pairs = mirrorCandidates(pose.bones, bone);
+    if (mirror && pairs.length !== 1)
+      throw Error(
+        pairs.length
+          ? '左右骨名称存在歧义，无法自动配对'
+          : '没有唯一的左右对应骨；可改用本地曲线复制',
+      );
+    const candidates = Object.keys(clip.channels)
+      .filter(tok => tok.endsWith('/' + kind + '/' + axis))
+      .map(tok => tok.split('/')[0])
+      .filter(b => !mirror || b === pairs[0]);
+    for (const b of candidates) $('transferBone').append(new Option(b, b));
+    if (!candidates.length) throw Error('目标动作没有匹配的可编辑通道（缺失或已锁定）');
+    if (candidates.includes(bone)) $('transferBone').value = bone;
+    else if (candidates.includes(pairs[0])) $('transferBone').value = pairs[0];
+    $('transferPreview').disabled = false;
+    set(
+      'transferStatus',
+      mirror
+        ? '镜像同类通道的草稿差量，叠加到目标原始动作；平移／缩放按 XY 联动。'
+        : '复制当前整条本地数值曲线，替换目标所选通道。',
+    );
+  } catch (e) {
+    if (transfer === context && seq === transferRevision)
+      set('transferStatus', '无法预览：' + e.message);
+  }
+}
+function openTransfer() {
+  stop();
+  cancelCurveInput();
+  gesture = null;
+  transfer = { source: clipName, token: id, draft: D, preview: null };
+  const [bone, kind, axis] = id.split('/');
+  set('transferSource', clipName + ' · ' + bone + ' · ' + kind + '/' + axis);
+  $('transferClip').replaceChildren(...Object.keys(I.clips).map(n => new Option(n, n)));
+  $('transferClip').value = clipName;
+  $('transferMode').value = 'copy';
+  $('transferTiming').value = 'fit';
+  $('transferDialog').showModal();
+  transferTargets();
+}
+function plotTransfer(plan, targetName) {
+  const canvas = $('transferPlot'),
+    dialog = $('transferDialog'),
+    style = getComputedStyle(dialog),
+    width = Math.max(
+      240,
+      Math.floor(
+        dialog.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+      ),
+    ),
+    row = 145;
+  canvas.width = width;
+  canvas.height = row * plan.lists.length;
+  canvas.hidden = !plan.lists.length;
+  const c = canvas.getContext('2d');
+  c.fillStyle = '#23323a';
+  c.fillRect(0, 0, width, canvas.height);
+  plan.lists.forEach(([tok, keys], i) => {
+    const before = keysOf(tok, targetName),
+      all = [...keys, ...before].map(k => k[1]),
+      lo = Math.min(...all),
+      hi = Math.max(...all),
+      padding = Math.max((hi - lo) * 0.12, 0.1),
+      x = t => 58 + ((t - plan.range[0]) / (plan.range[1] - plan.range[0])) * (width - 76),
+      y = v => i * row + 30 + ((hi + padding - v) / (hi - lo + 2 * padding)) * (row - 58);
+    c.font = '12px sans-serif';
+    c.fillStyle = '#e2eff1';
+    c.fillText(tok.split('/').slice(-2).join('/'), 12, i * row + 18);
+    for (const [points, color] of [
+      [before, '#a0afb8'],
+      [keys, '#ffd37e'],
+    ]) {
+      c.beginPath();
+      c.strokeStyle = color;
+      c.lineWidth = 1.5;
+      points.forEach(([t, v], n) => (n ? c.lineTo(x(t), y(v)) : c.moveTo(x(t), y(v))));
+      c.stroke();
+    }
+    c.fillStyle = '#a0afb8';
+    c.fillText(lo.toFixed(3), 4, i * row + row - 24);
+    c.fillText(hi.toFixed(3), 4, i * row + 40);
+    c.fillText(plan.range[0].toFixed(3) + ' s', 58, i * row + row - 6);
+    c.fillText(plan.range[1].toFixed(3) + ' s', width - 65, i * row + row - 6);
+  });
+}
+function previewTransfer() {
+  invalidateTransfer();
+  try {
+    const context = transfer;
+    if (!context || D !== context.draft || context.source !== clipName || context.token !== id)
+      throw Error('草稿或源通道已改变，请关闭后重新打开');
+    const targetName = $('transferClip').value,
+      targetBone = $('transferBone').value,
+      mode = $('transferMode').value,
+      timing = $('transferTiming').value,
+      [bone, kind] = context.token.split('/'),
+      source = clips[context.source],
+      target = clips[targetName];
+    if (!targetBone || !target) throw Error('请先选择可编辑的目标');
+    if (
+      context.source === targetName &&
+      context.token === targetBone + '/' + context.token.split('/').slice(1).join('/')
+    )
+      throw Error('源和目标是同一通道，请选择另一根骨骼或动作');
+    if (mode === 'mirror') {
+      const pairs = mirrorCandidates(pose.bones, bone);
+      if (pairs.length !== 1 || targetBone !== pairs[0])
+        throw Error('镜像目标必须是唯一的左右对应骨');
+      if (context.source === targetName) {
+        const parents = Object.fromEntries(pose.bones.map(b => [b.name, b.parent]));
+        const ancestor = (a, b) => {
+          const seen = new Set();
+          while (b && !seen.has(b)) {
+            if (a === b) return true;
+            seen.add(b);
+            b = parents[b];
+          }
+          return false;
+        };
+        if (ancestor(bone, targetBone) || ancestor(targetBone, bone))
+          throw Error('源和目标存在父子依赖，无法独立镜像');
+      }
+    }
+    const sourceTracks = patchedTracks(context.source),
+      targetTracks = patchedTracks(targetName),
+      frames = new Map(),
+      plan = planTransfer({
+        source,
+        target,
+        token: context.token,
+        targetBone,
+        mode,
+        timing,
+        knots: Object.keys(source.channels)
+          .filter(tok => tok.startsWith(bone + '/' + kind + '/'))
+          .flatMap(tok => keysOf(tok, context.source).map(k => k[0])),
+        value: (side, tok, time, original) =>
+          transferValue(
+            original
+              ? (side === 'source' ? source : target).tracks
+              : side === 'source'
+                ? sourceTracks
+                : targetTracks,
+            tok,
+            time,
+          ),
+        frame: (s, t) => {
+          const key = s + ':' + t;
+          if (!frames.has(key))
+            frames.set(key, [
+              transferFrame(context.source, bone, s, sourceTracks, bonesAt(pose, sourceTracks, s)),
+              transferFrame(
+                targetName,
+                targetBone,
+                t,
+                targetTracks,
+                bonesAt(pose, targetTracks, t),
+              ),
+            ]);
+          return frames.get(key);
+        },
+      });
+    const changed = plan.lists.filter(([tok, keys]) => !sameKeys(keys, keysOf(tok, targetName)));
+    plan.lists = changed;
+    context.preview = { ...plan, targetName, targetBone, draft: D };
+    $('transferDialog').dataset.preview = JSON.stringify({
+      source: context.source,
+      token: context.token,
+      targetName,
+      targetBone,
+      mode,
+      timing,
+      ...plan,
+    });
+    set(
+      'transferStatus',
+      changed.length
+        ? targetName +
+            ' · ' +
+            targetBone +
+            '\n' +
+            plan.notes.join('；') +
+            '\n灰色：目标当前草稿；黄色：复制结果。将覆盖这些目标通道的已有改动；一次撤销可整体恢复。\n按编辑器二维坐标转换，整帧之间线性插值；半帧采样最大差 ' +
+            plan.maxBetweenFrameError.toPrecision(3) +
+            '（通道单位），不等同于游戏运行验证。'
+        : '目标曲线已相同，无需写入。',
+    );
+    plotTransfer(plan, targetName);
+    $('transferApply').disabled = !changed.length;
+  } catch (e) {
+    set('transferStatus', '无法预览：' + e.message);
+  }
+}
+$('transferMode').onchange = transferTargets;
+$('transferClip').onchange = transferTargets;
+$('transferBone').onchange = () => invalidateTransfer();
+$('transferTiming').onchange = () => invalidateTransfer();
+$('transferPreview').onclick = previewTransfer;
+$('transferClose').onclick = () => $('transferDialog').close();
+$('transferDialog').onclose = () => {
+  transfer = null;
+  invalidateTransfer();
+};
+$('transferApply').onclick = () => {
+  const plan = transfer?.preview;
+  if (!plan || D !== plan.draft || transfer.source !== clipName || transfer.token !== id) {
+    invalidateTransfer('草稿或源通道已改变，请重新打开并预览。');
+    return;
+  }
+  let all = D.keys;
+  for (const [tok, keys] of plan.lists) all = withKeys(all, tok, keys, plan.targetName);
+  $('transferDialog').close();
+  commitDraft({ ...D, keys: all });
+  set(
+    'status',
+    '已复制到 ' +
+      plan.targetName +
+      ' · ' +
+      plan.targetBone +
+      '；' +
+      plan.lists.length +
+      ' 个通道，一次撤销可恢复。',
+  );
+};
+
 function putKeys(keys, tok = id) {
+  if (sameKeys(keys, keysOf(tok))) {
+    inspect();
+    drawSoon();
+    return;
+  }
   commitDraft({ ...D, keys: withKeys(D.keys, tok, keys) });
 }
 // Several channels in one undo step; lists holds [token, keys] pairs.
@@ -837,6 +1727,7 @@ function insertKey(time) {
     at = keys.findIndex(([x]) => x > s - 1e-6);
   if (at >= 0 && Math.abs(keys[at][0] - s) <= 1e-6) {
     keyNo = at;
+    selectKeys([at], keys);
     setClock(keys[at][0]);
     inspect();
     drawSoon();
@@ -850,6 +1741,7 @@ function insertKey(time) {
     [b, vb] = keys[at];
   keys.splice(at, 0, [s, fr(va + ((vb - va) * (s - a)) / (b - a))]);
   keyNo = at;
+  selectKeys([at], keys);
   setClock(s);
   putKeys(keys);
 }
@@ -863,17 +1755,172 @@ function deleteKey(n) {
   }
   keys.splice(n, 1);
   keyNo = keys.reduce((a, [x], i) => (Math.abs(x - t) < Math.abs(keys[a][0] - t) ? i : a), 0);
+  selectKeys([keyNo], keys);
   putKeys(keys);
 }
-// The whole frame nearest time strictly between key n's neighbours, or its own time if
-// it stays within half a frame of it (keys off the frame grid keep their time).
-function frameBetween(keys, n, time) {
-  let rate = C().sampleRate,
-    lo = Math.floor(keys[n - 1][0] * rate + 1e-4) + 1,
-    hi = Math.ceil(keys[n + 1][0] * rate - 1e-4) - 1;
-  if (Math.abs(time - keys[n][0]) < 0.5 / rate || lo > hi) return keys[n][0];
-  return clamp(Math.round(time * rate), lo, hi) / rate;
+// Selection belongs to one exact key timeline, so undo or a channel switch cannot
+// reinterpret stale indices as a different set of keys. Playback may move the active point.
+function selectKeys(indices, keys = keysOf()) {
+  keySelection = {
+    clip: clipName,
+    channel: id,
+    times: keys.map(k => k[0]).join(','),
+    indices: [...new Set(indices)].sort((a, b) => a - b),
+  };
 }
+function selectedKeys(keys = keysOf()) {
+  if (
+    !keySelection ||
+    keySelection.clip !== clipName ||
+    keySelection.channel !== id ||
+    keySelection.times !== keys.map(k => k[0]).join(',')
+  )
+    selectKeys([clamp(keyNo, 0, keys.length - 1)], keys);
+  return keySelection.indices.filter(i => i >= 0 && i < keys.length);
+}
+function followKey(n) {
+  const follow = selectedKeys().length === 1;
+  keyNo = n;
+  if (follow) selectKeys([n]);
+}
+function applyBatch(fn) {
+  stop();
+  cancelCurveInput();
+  try {
+    const before = keysOf(),
+      indices = selectedKeys(before);
+    const result = fn(before, indices);
+    if (!result) return;
+    const keys = Array.isArray(result) ? result : result.keys;
+    selectKeys(result.indices ?? indices, keys);
+    if (keySelection.indices.length) keyNo = keySelection.indices[0];
+    putKeys(keys);
+  } catch (e) {
+    error(e);
+  }
+}
+function copySelected() {
+  const keys = keysOf(),
+    indices = selectedKeys(keys);
+  if (!indices.length || C().channels[id].whole) return;
+  keyClipboard = { clip: clipName, channel: id, keys: indices.map(i => [...keys[i]]) };
+  set('status', '已复制 ' + indices.length + ' 点；在本通道的播放位置粘贴，重合点替换数值。');
+  inspect();
+}
+const canPaste = () =>
+  keyClipboard?.clip === clipName && keyClipboard.channel === id && !C()?.channels[id]?.whole;
+function pasteSelected() {
+  if (canPaste()) applyBatch(keys => pasteKeys(keys, keyClipboard.keys, t, C().sampleRate));
+}
+function deleteSelected() {
+  if (C().channels[id].whole) {
+    error(Error('此通道只能整条偏移，不能删关键帧'));
+    return;
+  }
+  applyBatch((keys, indices) => {
+    const removable = new Set(indices.filter(i => i > 0 && i < keys.length - 1));
+    if (!removable.size) {
+      error(Error('首尾关键帧不能删除'));
+      return;
+    }
+    const next = keys.filter((_, i) => !removable.has(i));
+    keyNo = Math.min(keyNo, next.length - 1);
+    set('status', '已删除 ' + removable.size + ' 点；首尾点保留。');
+    return { keys: next, indices: [keyNo] };
+  });
+}
+function originalValue(s) {
+  const [bn, kind, axis] = id.split('/'),
+    tr = C().tracks[bn] ?? {},
+    split = tr[kind + axis];
+  return sample(split ?? tr[kind], s, split ? 'value' : axis, kind === 'scale' ? 1 : 0);
+}
+function batchTools(ch) {
+  const indices = selectedKeys(),
+    start = $('tools').children.length;
+  const details = el('details'),
+    summary = el('summary', '已选 ' + indices.length + ' 点 · 批量编辑');
+  details.className = 'batch-tools';
+  details.open = batchOpen || indices.length > 1;
+  details.ontoggle = () => {
+    batchOpen = details.open;
+  };
+  details.append(summary);
+  const has = indices.length > 0;
+  btn('全选本通道', () => {
+    selectKeys(keysOf().map((_, i) => i));
+    inspect();
+    drawSoon();
+  });
+  btn('清空选点', () => {
+    selectKeys([]);
+    inspect();
+    drawSoon();
+  });
+  field('选中点数值偏移', batchOffset, v => {
+    batchOffset = v;
+  });
+  btn(ch.whole ? '应用整条偏移' : '应用选点偏移', () => {
+    if (batchOffset)
+      applyBatch((keys, sel) => valueKeys(keys, sel, v => v + batchOffset, ch.whole));
+  }).disabled = !has;
+  if (!ch.whole) {
+    field(
+      '选中点时间偏移 / 帧',
+      batchFrames,
+      v => {
+        batchFrames = Math.round(v);
+      },
+      { step: '1' },
+    );
+    btn('应用时间偏移', () =>
+      applyBatch((keys, sel) => shiftKeys(keys, sel, batchFrames, C().sampleRate)),
+    ).disabled = !has;
+    field('选中点数值倍率', batchFactor, v => {
+      batchFactor = v;
+    });
+    field('数值缩放中心', batchPivot, v => {
+      batchPivot = v;
+    });
+    btn('应用数值缩放', () => {
+      if (batchFactor !== 1)
+        applyBatch((keys, sel) =>
+          valueKeys(keys, sel, v => batchPivot + (v - batchPivot) * batchFactor),
+        );
+    }).disabled = !has;
+    btn('平滑选中点', () => applyBatch(smoothKeys)).disabled = !has;
+    btn('复制选中点', copySelected).disabled = !has;
+    btn('粘贴到播放位置', pasteSelected).disabled = !canPaste();
+    btn('删除选中点', deleteSelected).disabled = !has;
+    btn('恢复选中点数值', () =>
+      applyBatch((keys, sel) => {
+        const selected = new Set(sel);
+        return keys.map(([s, v], i) => [s, selected.has(i) ? originalValue(s) : v]);
+      }),
+    ).disabled = !has;
+  }
+  const restore = btn('恢复本通道原始曲线', () =>
+    applyBatch(() => {
+      const keys = ch.times.map((s, i) => [s, ch.values[i]]);
+      keyNo = clamp(keyNo, 0, keys.length - 1);
+      return { keys, indices: [keyNo] };
+    }),
+  );
+  restore.disabled = !D.keys[clipName]?.[id];
+  btn(originalCurve ? '隐藏原曲线对照' : '显示原曲线对照', () => {
+    originalCurve = !originalCurve;
+    inspect();
+    drawSoon();
+  });
+  memo(
+    ch.whole
+      ? '本通道仅支持整条等量偏移和整条恢复。'
+      : '空白处拖框选；Shift 点击增减、Shift 框选追加；Ctrl+A/C/V 在曲线内操作。成组拖动保持顺序、按整帧吸附；含首尾点时只能改值。平滑为一次半强度邻点加权，首尾值保留。恢复选点保留时间；整条恢复同时还原增删与时间。',
+  );
+  details.append(...Array.from($('tools').children).slice(start));
+  $('tools').append(restore, details);
+}
+
 function moveKey(n, time) {
   let keys = keysOf();
   if (C().channels[id].whole || n <= 0 || n >= keys.length - 1) throw Error('首尾关键帧不能改时间');
@@ -882,6 +1929,7 @@ function moveKey(n, time) {
     throw Error('新时间必须在相邻两个关键帧之间');
   if (s === keys[n][0]) return;
   keys[n][0] = s;
+  selectKeys([n], keys);
   setClock(s);
   putKeys(keys);
 }
@@ -964,6 +2012,11 @@ function placeTransport(m) {
   const bone = m === 'bone',
     tr = $('transport');
   document.querySelector('main').classList.toggle('bone-layout', bone);
+  $('assets').hidden = bone;
+  $('boneTree').hidden = $('boneLegend').hidden = !bone;
+  $('onionSkin').hidden = $('boneLines').hidden = !bone;
+  $('onionLegend').hidden = !bone || !onionSkin || !C()?.channels[id];
+  updateTimelineView();
   if (bone) $('dockTransport').append(tr);
   else $('hint').before(tr);
   $('curveBox').hidden = !bone;
@@ -971,8 +2024,10 @@ function placeTransport(m) {
   curvePts = [];
 }
 function cancelCurveInput() {
+  if (curveGesture?.type === 'box') keySelection = curveGesture.before;
   curveGesture = null;
   navGesture = null;
+  sheetGesture = null;
   if (curveDrag) {
     curveDrag = null;
     lastTracks = null;
@@ -1007,6 +2062,7 @@ function stepKey(dir) {
   let k = dir > 0 ? ts.findIndex(v => v > t + 1e-7) : ts.findLastIndex(v => v < t - 1e-7);
   if (k < 0) k = dir > 0 ? ts.length - 1 : 0;
   keyNo = k;
+  selectKeys([k]);
   setClock(ts[k]);
   inspect();
   drawSoon();
@@ -1040,6 +2096,7 @@ function graph() {
   const ch = C()?.channels[id];
   curvePts = [];
   curveGeom = null;
+  delete curve.dataset.keyState;
   initWindow();
   const d = clipDuration(),
     start = winStart,
@@ -1072,11 +2129,7 @@ function graph() {
     ctx.fillStyle = '#b3cac7';
     ctx.fillText((n * step).toFixed(prec), clamp(x + 2, left, w - 34), 14);
   }
-  set('windowRange', `${start.toFixed(3)} – ${end.toFixed(3)} s`);
-  set('zoomLevel', `${Number((d / winSpan).toFixed(1))}×`);
-  $('zoomOut').disabled = $('zoomAll').disabled = winSpan >= d - 1e-8;
-  $('zoomIn').disabled = winSpan <= Math.min(d, Math.max(d / 512, 1 / 120)) + 1e-8;
-  overviewDraw(d);
+  timelineWindow();
   $('prevKey').disabled = !ch || t <= ch.times[0] + 1e-7;
   $('nextKey').disabled = !ch || t >= ch.times.at(-1) - 1e-7;
   if (!ch) {
@@ -1093,7 +2146,12 @@ function graph() {
     hi = n - 1;
   while (lo + 1 < n && ts[lo + 1] < start) lo++;
   while (hi > 0 && ts[hi - 1] > end) hi--;
-  const local = v.slice(lo, hi + 1);
+  const selected = new Set(selectedKeys()),
+    compare = originalCurve && D.keys[clipName]?.[id],
+    original = compare ? ch.times.map((s, i) => [s, ch.values[i]]) : [],
+    local = v
+      .slice(lo, hi + 1)
+      .concat(original.filter(([s]) => s >= start && s <= end).map(k => k[1]));
   // A flat channel still gets room to drag a key: at least ±2 (° or px), ±0.02 for scale.
   let min = Math.min(...local),
     max = Math.max(...local),
@@ -1130,6 +2188,21 @@ function graph() {
   ctx.beginPath();
   ctx.rect(left - 4, 21, pw + 8, h - 21);
   ctx.clip();
+  if (compare) {
+    ctx.beginPath();
+    for (let j = 0; j <= pw; j += 2) {
+      const s = start + (j / pw) * winSpan,
+        x = px(s),
+        y = py(originalValue(s));
+      if (!j) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = '#b4c7cd88';
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([5, 4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
   ctx.beginPath();
   for (let i = lo; i <= hi; i++) {
     const x = px(ts[i]),
@@ -1154,12 +2227,17 @@ function graph() {
     changed = i => stored[i] !== undefined && orig.get(stored[i][0]) !== stored[i][1];
   let sel;
   for (let p of curvePts) {
-    if (p.k === ki) {
+    if (p.k === ki && selected.has(p.k)) {
       sel = p;
       continue;
     }
-    if (p.x - lastX < 7 && !changed(p.k)) continue;
-    dots(p, 2.7, changed(p.k) ? '#e3aa78' : '#ace4d6');
+    if (selected.has(p.k)) {
+      dots(p, 5, '#27363a');
+      dots(p, 3.8, '#6eeaff');
+    } else {
+      if (p.x - lastX < 7 && !changed(p.k)) continue;
+      dots(p, 2.7, changed(p.k) ? '#e3aa78' : '#ace4d6');
+    }
     lastX = p.x;
   }
   if (t >= start - 1e-8 && t <= end + 1e-8) line(px(t), 21, px(t), h, '#f5bd65');
@@ -1167,7 +2245,22 @@ function graph() {
     dots(sel, 5.5, '#27363a');
     dots(sel, 3.8, '#ffd17b');
   }
+  const box = curveGesture?.type === 'box' && curveGesture.moved ? curveGesture : null;
+  if (box) {
+    ctx.fillStyle = '#6eeaff22';
+    ctx.strokeStyle = '#6eeaff';
+    ctx.fillRect(box.x, box.y, box.toX - box.x, box.toY - box.y);
+    ctx.strokeRect(box.x, box.y, box.toX - box.x, box.toY - box.y);
+  }
   ctx.restore();
+  curve.dataset.keyState = JSON.stringify({
+    ...curveGeom,
+    selected: [...selected],
+    active: ki,
+    points: curvePts,
+    keys,
+    original: !!compare,
+  });
   if (t >= start - 1e-8 && t <= end + 1e-8) {
     let x = px(t);
     ctx.fillStyle = '#ffd17b';
@@ -1189,12 +2282,24 @@ function graph() {
   set('channelLabel', `${short(id.split('/')[0])} · ${prop}`);
   set(
     'curveReadout',
-    `第 ${ki + 1}/${n} 点 · ${ts[ki].toFixed(3)} s · 值 ${fr(v[ki])}${ch.whole ? ' · 整条偏移' : ''}`,
+    `第 ${ki + 1}/${n} 点 · ${ts[ki].toFixed(3)} s · 值 ${fr(v[ki])} · 已选 ${selected.size} 点${ch.whole ? ' · 整条偏移' : ''}`,
   );
 }
 
 function draw() {
+  drawPreview();
+  view.dataset.viewport = JSON.stringify({
+    mode,
+    camera: cam,
+    panTool,
+    panning: gesture?.op === 'pan',
+  });
+  filmCanvas.dataset.viewport = JSON.stringify({ mode, camera: filmView, panning: !!filmGesture });
+}
+function drawPreview() {
   if (!I || !D) return;
+  if (mode !== 'bone' || !onionSkin || !id) delete view.dataset.onionState;
+  $('onionLegend').hidden = mode !== 'bone' || !onionSkin || !C()?.channels[id];
   let [w, h, d] = sizeCanvas(view);
   sizeCanvas(wc);
   if (W !== w || H !== h) cam = null;
@@ -1206,7 +2311,8 @@ function draw() {
   wc.style.visibility = 'hidden';
   hit = [];
   gizmo = poseHandle = null;
-  if (mode === 'bone') graph();
+  delete view.dataset.poseHandle;
+  if (mode === 'bone') timelineView === 'sheet' ? drawSheet() : graph();
   if (!id && mode !== 'parts') return;
   if (['np', 'shot', 'cam'].includes(mode)) drawFilm();
   if (mode === 'shot') {
@@ -1287,7 +2393,9 @@ function draw() {
         g.moveTo(...P(j));
         g.lineTo(...P(k));
         g.lineTo(...P(l));
-        g.closePath();
+        // closePath() on this growing path stalls Chromium with dense meshes.
+        // Draw the closing edge explicitly, retaining every triangle.
+        g.lineTo(...P(j));
       }
       g.strokeStyle = '#80e3cf85';
       g.lineWidth = 0.65;
@@ -1324,6 +2432,8 @@ function draw() {
       }
       replaceKeys(tr, moved);
     }
+    const ghosts = mode === 'bone' && onionSkin ? onionFrames(tr) : [];
+    if (!ghosts.length) delete view.dataset.onionState;
     mat = bonesAt(pose, tr, t);
     let parts = costume(mat);
     frameModel(parts);
@@ -1343,6 +2453,9 @@ function draw() {
       );
       return;
     }
+    for (const frame of ghosts)
+      for (const part of frame.parts)
+        outline(part, null, frame.time < t ? '#5fdad84a' : '#f6a35c45');
     highlightBranch(parts, id.split('/')[0]);
     for (let i = 0; i < mat.length; i++) {
       let b = pose.bones[i],
@@ -1395,6 +2508,14 @@ function drawPose() {
     clamp(oy - RING + 8, 15, H - 15),
   );
   poseHandle = { bn, ox, oy, rotate, move };
+  view.dataset.poseHandle = JSON.stringify({
+    bone: bn,
+    x: ox,
+    y: oy,
+    radius: RING,
+    scale: cam.s,
+    time: t,
+  });
 }
 // The channels a press at (x, y) on pose mode's handles would edit, or null.
 function poseTarget(x, y) {
@@ -1420,15 +2541,16 @@ function startPose(toks, x, y) {
     b = m[i],
     q = m[pose._idx[pose.bones[i].parent]] ?? [1, 0, 0, 1, 0, 0],
     [ox, oy] = map(b[4], b[5]),
-    z = { op: 'pose', plan, toks, q, x, y, ox, oy, deltas: {}, keys: {} };
+    z = { op: 'pose', clip: clipName, bone: bn, plan, toks, q, x, y, ox, oy, deltas: {}, keys: {} };
+  if (Math.abs(q[0] * q[3] - q[1] * q[2]) < 1e-12)
+    throw Error('该帧父骨骼缩放为零或接近零，不能编辑这根骨骼的姿势');
   if (toks[0].endsWith('/rotate/value')) {
     // The bone's x axis, or its parent's if it is scaled to nothing.
     z.dir = Math.hypot(b[0], b[2]) > 1e-9 ? [b[0], b[2]] : [q[0], q[2]];
     z.angle = Math.atan2(oy - y, x - ox) / deg;
     z.turn = 0;
     z.local = parentAngle(q, ...z.dir);
-  } else if (Math.abs(q[0] * q[3] - q[1] * q[2]) < 1e-12)
-    throw Error('该帧父骨骼缩放为零，不能移动这根骨骼');
+  }
   for (let k of toks) z.deltas[k] = 0;
   z.keys = Object.fromEntries(poseKeys(plan, z.deltas));
   gesture = z;
@@ -1452,7 +2574,9 @@ function dragPose(z, x, y) {
       wx = (x - z.x) / cam.s,
       wy = (z.y - y) / cam.s;
     for (let k of z.toks)
-      z.deltas[k] = k.endsWith('/x') ? (q[3] * wx - q[1] * wy) / det : (q[0] * wy - q[2] * wx) / det;
+      z.deltas[k] = k.endsWith('/x')
+        ? (q[3] * wx - q[1] * wy) / det
+        : (q[0] * wy - q[2] * wx) / det;
   }
   z.keys = Object.fromEntries(poseKeys(z.plan, z.deltas));
 }
@@ -1538,15 +2662,64 @@ function paint(x, y) {
   gesture.prev = [u, v];
   drawSoon();
 }
+function stageCanPan() {
+  return !!cam && !['np', 'shot'].includes(mode);
+}
+function wantsPan(e) {
+  return (
+    e.button === 1 ||
+    e.button === 2 ||
+    (mode !== 'bone' && e.button === 0 && (panTool || spaceHeld || e.altKey))
+  );
+}
+function previewCursors() {
+  view.style.cursor =
+    gesture?.op === 'pan'
+      ? 'grabbing'
+      : mode === 'bone' && spaceHeld
+        ? 'not-allowed'
+        : mode !== 'bone' && stageCanPan() && (panTool || spaceHeld)
+          ? 'grab'
+          : '';
+  filmCanvas.style.cursor = filmGesture ? 'grabbing' : 'grab';
+}
+function endViewInput(e, cancel = false) {
+  if (e && e.pointerId !== viewPointer) return;
+  const pid = viewPointer;
+  viewPointer = null;
+  endGesture(cancel);
+  if (pid !== null && view.hasPointerCapture(pid)) view.releasePointerCapture(pid);
+  previewCursors();
+}
+function endFilmInput(e, cancel = false) {
+  if (!filmGesture || (e && e.pointerId !== filmGesture.pid)) return;
+  const z = filmGesture;
+  filmGesture = null;
+  if (cancel) filmView = { ...z.before };
+  if (filmCanvas.hasPointerCapture(z.pid)) filmCanvas.releasePointerCapture(z.pid);
+  previewCursors();
+  drawSoon();
+}
 function pointerStart(e) {
+  if (![0, 1, 2].includes(e.button) || viewPointer !== null || (e.button !== 0 && !stageCanPan()))
+    return;
   if ((!id && mode !== 'parts') || (!cam && !['np', 'shot'].includes(mode))) return;
+  // Bone edits and viewport navigation never share a left-button gesture.
+  if (mode === 'bone' && e.button === 0 && (spaceHeld || e.altKey)) {
+    e.preventDefault();
+    return;
+  }
   let [x, y] = point(e);
   stop();
+  view.focus({ preventScroll: true });
+  viewPointer = e.pointerId;
   view.setPointerCapture(e.pointerId);
-  if ((e.altKey || e.button === 1) && cam) {
+  if (wantsPan(e) && stageCanPan()) {
     e.preventDefault();
+    gesture = { op: 'pan', button: e.button, x, y, cx: cam.x, cy: cam.y, autoFrame };
     autoFrame = false;
-    gesture = { op: 'pan', x, y, cx: cam.x, cy: cam.y };
+    previewCursors();
+    drawSoon();
     return;
   }
   if (e.button !== 0) return;
@@ -1668,7 +2841,24 @@ function pointerStart(e) {
   }
 }
 function pointerMove(e) {
+  if (gesture && e.pointerId !== viewPointer) return;
+  if (mode === 'bone' && gesture) {
+    const mask = gesture.op === 'pan' ? (gesture.button === 1 ? 4 : 2) : 1;
+    if (!(e.buttons & mask)) {
+      endViewInput(e);
+      return;
+    }
+  }
   if (!gesture) {
+    if (mode === 'bone' && (spaceHeld || e.altKey)) {
+      view.style.cursor = 'not-allowed';
+      return;
+    }
+    if (mode !== 'bone' && stageCanPan() && (panTool || spaceHeld || e.altKey)) {
+      view.style.cursor = 'grab';
+      return;
+    }
+    view.style.cursor = '';
     if (mode === 'tex') {
       hover = point(e);
       drawSoon();
@@ -1721,6 +2911,15 @@ function endGesture(cancel = false) {
   let z = gesture;
   gesture = null;
   if (!z) return;
+  if (z.op === 'pan') {
+    if (cancel && cam) {
+      cam.x = z.cx;
+      cam.y = z.cy;
+      autoFrame = z.autoFrame;
+    }
+    drawSoon();
+    return;
+  }
   if (z.op === 'prop') {
     if (!cancel && (z.dx || z.dy))
       commit(['props', id], {
@@ -1738,7 +2937,14 @@ function endGesture(cancel = false) {
     return;
   }
   if (z.op === 'pose') {
-    if (cancel || !putPose(z.plan, z.deltas)) {
+    if (
+      cancel ||
+      mode !== 'bone' ||
+      !posing ||
+      z.clip !== clipName ||
+      z.bone !== id.split('/')[0] ||
+      !putPose(z.plan, z.deltas)
+    ) {
       keyNo = nearestKey();
       inspect();
       drawSoon();
@@ -1773,10 +2979,16 @@ view.onpointerleave = () => {
 };
 view.onpointerdown = pointerStart;
 view.onpointermove = pointerMove;
-view.onpointerup = () => endGesture();
-view.onpointercancel = () => endGesture(true);
+view.onpointerup = e => endViewInput(e);
+view.onpointercancel = view.onlostpointercapture = e => endViewInput(e, true);
+view.oncontextmenu = e => {
+  if (stageCanPan()) e.preventDefault();
+};
+view.onauxclick = e => {
+  if (e.button === 1 && stageCanPan()) e.preventDefault();
+};
 view.onwheel = e => {
-  if (!cam || mode === 'np') return;
+  if (!stageCanPan() || gesture) return;
   e.preventDefault();
   autoFrame = false;
   let [x, y] = point(e),
@@ -1786,6 +2998,71 @@ view.onwheel = e => {
   cam.y = y + v * cam.s;
   drawSoon();
 };
+filmCanvas.onpointerdown = e => {
+  if (filmGesture || ![0, 1, 2].includes(e.button) || $('scene').hidden) return;
+  e.preventDefault();
+  filmCanvas.focus({ preventScroll: true });
+  filmCanvas.setPointerCapture(e.pointerId);
+  const [x, y] = point(e, filmCanvas);
+  filmGesture = { pid: e.pointerId, x, y, before: { ...filmView } };
+  previewCursors();
+  drawSoon();
+};
+filmCanvas.onpointermove = e => {
+  if (!filmGesture || e.pointerId !== filmGesture.pid) return;
+  const [x, y] = point(e, filmCanvas),
+    z = filmGesture;
+  filmView.x = z.before.x + x - z.x;
+  filmView.y = z.before.y + y - z.y;
+  drawSoon();
+};
+filmCanvas.onpointerup = e => endFilmInput(e);
+filmCanvas.onpointercancel = filmCanvas.onlostpointercapture = e => endFilmInput(e, true);
+filmCanvas.oncontextmenu = e => e.preventDefault();
+filmCanvas.onauxclick = e => {
+  if (e.button === 1) e.preventDefault();
+};
+filmCanvas.onwheel = e => {
+  if ($('scene').hidden || filmGesture) return;
+  e.preventDefault();
+  const [px, py] = point(e, filmCanvas),
+    x = px - filmCanvas.clientWidth / 2,
+    y = py - filmCanvas.clientHeight / 2,
+    old = filmView.s,
+    delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? filmCanvas.clientHeight : 1);
+  filmView.s = clamp(old * Math.exp(-delta * 0.0015), 0.05, 40);
+  filmView.x = x - ((x - filmView.x) * filmView.s) / old;
+  filmView.y = y - ((y - filmView.y) * filmView.s) / old;
+  drawSoon();
+};
+window.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !authorPick && (gesture?.op === 'pan' || filmGesture)) {
+    e.preventDefault();
+    endViewInput(null, true);
+    endFilmInput(null, true);
+    return;
+  }
+  if (e.code !== 'Space' || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+  if (
+    document.querySelector('dialog[open]') ||
+    e.target.closest?.('input, textarea, select, button, [contenteditable=true]') ||
+    [curve, sheet, overview].includes(e.target)
+  )
+    return;
+  e.preventDefault();
+  spaceHeld = true;
+  previewCursors();
+});
+window.addEventListener('keyup', e => {
+  if (e.code !== 'Space') return;
+  spaceHeld = false;
+  previewCursors();
+});
+window.addEventListener('blur', () => {
+  spaceHeld = false;
+  endViewInput(null, true);
+  endFilmInput(null, true);
+});
 function validGeom() {
   return mode === 'bone' && curveGeom?.clip === clipName && curveGeom.channel === id;
 }
@@ -1795,10 +3072,10 @@ function seekOnCurve(x) {
   setClock(z.start + clamp((x - z.left) / z.pw, 0, 1) * z.span);
   let k = nearestKey();
   if (posing) {
-    keyNo = k;
+    followKey(k);
     inspect();
   } else if (k !== keyNo) {
-    keyNo = k;
+    followKey(k);
     updateKeyFields();
   }
   drawSoon();
@@ -1825,18 +3102,47 @@ curve.onpointerdown = e => {
   curve.setPointerCapture(e.pointerId);
   const pan = e.altKey || e.button === 1,
     p = !pan && y > 21 ? nearest(x, y, curvePts, 9) : null;
-  curveGesture = { type: pan ? 'pan' : p ? 'key' : 'seek', pid: e.pointerId, x, start: winStart };
+  curveGesture = {
+    type: pan ? 'pan' : p ? 'key' : y <= 21 ? 'seek' : 'box',
+    pid: e.pointerId,
+    x,
+    y,
+    start: winStart,
+  };
   if (p) {
+    const keys = keysOf(),
+      selected = new Set(selectedKeys(keys));
     keyNo = p.k;
-    let keys = keysOf();
+    if (e.shiftKey) {
+      if (selected.has(p.k)) selected.delete(p.k);
+      else selected.add(p.k);
+      selectKeys([...selected], keys);
+    } else if (!selected.has(p.k)) selectKeys([p.k], keys);
     setClock(keys[keyNo][0]);
-    // The first few pixels decide whether the drag changes the value or the time.
-    curveDrag = { ...curveGeom, x, y, start: keys, keys: keys.map(k => [...k]), axis: '' };
-    updateKeyFields();
+    if (!e.shiftKey)
+      curveDrag = {
+        ...curveGeom,
+        x,
+        y,
+        active: keyNo,
+        indices: [...selectedKeys(keys)],
+        start: keys,
+        keys: keys.map(k => [...k]),
+        axis: '',
+      };
+    inspect();
     drawSoon();
-  } else if (!pan) seekOnCurve(x);
+  } else if (!pan && y <= 21) seekOnCurve(x);
+  else if (!pan) {
+    Object.assign(curveGesture, {
+      before: keySelection,
+      add: e.shiftKey ? [...selectedKeys()] : [],
+      toX: x,
+      toY: y,
+      moved: false,
+    });
+  }
 };
-// Whether key n of keys can move in time: not in a `whole` channel, and not the first or last.
 const timeMovable = (keys, n) => !C().channels[id].whole && n > 0 && n < keys.length - 1;
 curve.onpointermove = e => {
   if (!validGeom()) return;
@@ -1844,35 +3150,56 @@ curve.onpointermove = e => {
     gs = curveGesture;
   if (!gs) {
     let p = y > 21 && nearest(x, y, curvePts, 9);
-    curve.style.cursor = e.altKey
-      ? 'grab'
-      : p
-        ? timeMovable(liveKeys(), p.k)
-          ? 'move'
-          : 'ns-resize'
-        : 'crosshair';
-    curve.title = p ? `第 ${p.k + 1} 点 · ${liveKeys()[p.k][0].toFixed(3)} s` : '';
+    curve.style.cursor = e.altKey ? 'grab' : p ? 'move' : 'crosshair';
+    curve.title = p ? '第 ' + (p.k + 1) + ' 点 · ' + liveKeys()[p.k][0].toFixed(3) + ' s' : '';
     return;
   }
   if (e.pointerId !== gs.pid) return;
   if (gs.type === 'pan') panWindow(gs.start + ((gs.x - x) / curveGeom.pw) * winSpan);
   else if (gs.type === 'seek') seekOnCurve(x);
-  else if (curveDrag) {
+  else if (gs.type === 'box') {
+    gs.toX = clamp(x, curveGeom.left, curveGeom.right);
+    gs.toY = clamp(y, curveGeom.top, curveGeom.bottom);
+    gs.moved ||= Math.max(Math.abs(x - gs.x), Math.abs(y - gs.y)) > 4;
+    if (gs.moved) {
+      selectKeys([
+        ...gs.add,
+        ...curvePts
+          .filter(
+            p =>
+              p.x >= Math.min(gs.x, gs.toX) &&
+              p.x <= Math.max(gs.x, gs.toX) &&
+              p.y >= Math.min(gs.y, gs.toY) &&
+              p.y <= Math.max(gs.y, gs.toY),
+          )
+          .map(p => p.k),
+      ]);
+      drawSoon();
+    }
+  } else if (curveDrag) {
     const z = curveDrag,
       dx = Math.abs(x - z.x),
       dy = Math.abs(y - z.y);
-    if (!z.axis && !timeMovable(z.start, keyNo)) z.axis = 'value';
+    if (!z.axis && z.indices.some(i => !timeMovable(z.start, i))) z.axis = 'value';
     if (!z.axis && Math.max(dx, dy) > 4) z.axis = dx > dy ? 'time' : 'value';
     if (z.axis === 'time') {
-      let s = frameBetween(z.start, keyNo, z.start[keyNo][0] + ((x - z.x) / z.pw) * z.span);
-      z.keys = z.start.map(k => [...k]);
-      z.keys[keyNo][0] = s;
-      setClock(s);
+      try {
+        z.keys = shiftKeys(
+          z.start,
+          z.indices,
+          ((x - z.x) / z.pw) * z.span * C().sampleRate,
+          C().sampleRate,
+        );
+        setClock(z.keys[z.active][0]);
+      } catch (e) {
+        error(e);
+      }
     } else if (z.axis === 'value') {
-      const delta = ((z.y - y) * (z.high - z.low)) / z.ph;
+      const delta = ((z.y - y) * (z.high - z.low)) / z.ph,
+        selected = new Set(z.indices);
       z.keys = z.start.map(([s, v], i) => [
         s,
-        v + (C().channels[id].whole || i === keyNo ? delta : 0),
+        v + (C().channels[id].whole || selected.has(i) ? delta : 0),
       ]);
     }
     updateKeyFields();
@@ -1880,15 +3207,28 @@ curve.onpointermove = e => {
   }
 };
 function endCurve(e, cancel) {
-  if (!curveGesture || curveGesture.pid !== e.pointerId) return;
-  let z = curveDrag;
+  const gs = curveGesture;
+  if (!gs || gs.pid !== e.pointerId) return;
+  const z = curveDrag;
+  if (gs.type === 'box' && !cancel) {
+    gs.type = 'finished';
+    if (!gs.moved) {
+      selectKeys(gs.add);
+      seekOnCurve(gs.x);
+    } else if (selectedKeys().length) keyNo = selectedKeys()[0];
+  }
   cancelCurveInput();
-  if (z && !cancel && z.keys[keyNo][0] !== z.start[keyNo][0]) putKeys(z.keys);
-  else if (z && !cancel && fr(z.keys[keyNo][1]) !== fr(z.start[keyNo][1]))
-    setKey(keyNo, fr(z.keys[keyNo][1]));
-  else {
-    if (z) setClock(z.start[keyNo][0]);
-    updateKeyFields();
+  if (z && !cancel && z.clip === clipName && z.channel === id) {
+    let keys = z.keys;
+    if (z.axis === 'value') {
+      const delta = fr(z.keys[z.active][1]) - z.start[z.active][1];
+      keys = valueKeys(z.start, z.indices, v => v + delta, C().channels[id].whole);
+    }
+    selectKeys(z.indices, keys);
+    putKeys(keys);
+  } else {
+    if (z) setClock(z.start[z.active][0]);
+    inspect();
     drawSoon();
   }
 }
@@ -1919,10 +3259,28 @@ $('zoomIn').onclick = () => zoomWindow(0.5);
 $('zoomOut').onclick = () => zoomWindow(2);
 $('zoomAll').onclick = () => zoomWindow(Infinity);
 curve.onkeydown = e => {
+  if (e.key === 'Escape' && curveGesture) {
+    e.preventDefault();
+    endCurve({ pointerId: curveGesture.pid }, true);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !curveGesture && validGeom()) {
+    const key = e.key.toLowerCase();
+    if (['a', 'c', 'v'].includes(key)) {
+      e.preventDefault();
+      if (key === 'a') {
+        selectKeys(keysOf().map((_, i) => i));
+        inspect();
+        drawSoon();
+      } else if (key === 'c') copySelected();
+      else pasteSelected();
+      return;
+    }
+  }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === 'Delete' || e.key === 'Insert') {
     e.preventDefault();
-    if (validGeom() && !curveGesture) e.key === 'Delete' ? deleteKey(keyNo) : insertKey(t);
+    if (validGeom() && !curveGesture) e.key === 'Delete' ? deleteSelected() : insertKey(t);
     return;
   }
   if (['ArrowLeft', 'ArrowRight', ' ', '+', '=', '-', 'Home'].includes(e.key)) {
@@ -1963,12 +3321,26 @@ $('foldTools').onclick = () => {
   set('foldTools', open ? '收起关键帧属性 ▴' : '关键帧属性 ▾');
 };
 
+$('panView').onclick = () => {
+  if (mode === 'bone') return;
+  endViewInput(null, true);
+  endFilmInput(null, true);
+  panTool = !panTool;
+  $('panView').setAttribute('aria-pressed', String(panTool));
+  $('panView').classList.toggle('on', panTool);
+  previewCursors();
+  drawSoon();
+};
 $('fit').onclick = () => {
+  endViewInput(null, true);
+  endFilmInput(null, true);
+  filmView = { s: 1, x: 0, y: 0 };
   autoFrame = true;
   cam = null;
   drawSoon();
 };
 $('poseMode').onclick = () => {
+  if (gesture?.op === 'pose') endGesture(true);
   posing = !posing;
   $('poseMode').classList.toggle('on', posing);
   $('poseMode').setAttribute('aria-pressed', String(posing));
@@ -1991,7 +3363,7 @@ $('time').oninput = () => {
   stop();
   setClock(+$('time').value);
   if (mode === 'bone') {
-    keyNo = nearestKey();
+    followKey(nearestKey());
     inspect();
   }
   drawSoon();
@@ -2012,7 +3384,7 @@ $('play').onclick = () => {
     if (mode === 'bone' && C()?.channels[id]) {
       const k = nearestKey();
       if (k !== keyNo) {
-        keyNo = k;
+        followKey(k);
         updateKeyFields();
       }
     }
@@ -2075,7 +3447,8 @@ $('save').onclick = () => persist('save');
 $('build').onclick = () => persist('build');
 $('closeDialog').onclick = () => $('result').close();
 window.onkeydown = e => {
-  if (!D || e.repeat || document.querySelector('#authorDialog[open]')) return;
+  if (!D || e.repeat || document.querySelector('#authorDialog[open], #transferDialog[open]'))
+    return;
   if (authorPick) {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -2106,6 +3479,7 @@ window.onbeforeunload = e => {
 };
 new ResizeObserver(() => drawSoon()).observe($('stage'));
 new ResizeObserver(() => drawSoon()).observe(curve);
+new ResizeObserver(() => drawSoon()).observe($('sheetViewport'));
 async function init() {
   [I, D] = await Promise.all([api('info'), api('draft')]);
   saved = D;
@@ -3209,7 +4583,8 @@ function drawFilm() {
       if (ok) drawParts.push({ ...p, xy });
     }
   }
-  if (filmGPU) filmGPU(drawParts, img, { s: 1, x: w / 2, y: h / 2 }, w, h);
+  if (filmGPU)
+    filmGPU(drawParts, img, { s: filmView.s, x: w / 2 + filmView.x, y: h / 2 + filmView.y }, w, h);
   if (mode === 'shot') set('usageNow', phaseAt(t));
   set(
     'caption',
