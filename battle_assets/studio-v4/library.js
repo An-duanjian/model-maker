@@ -99,6 +99,7 @@ function filter() {
 }
 async function load() {
   const my = ++version;
+  const inputBefore = $('Home').value;
   data = null;
   filter();
   $('Link').hidden = true;
@@ -107,17 +108,21 @@ async function load() {
     const d = await api('library-catalog?id=' + encodeURIComponent($('Region').value));
     if (my !== version) return;
     data = d;
-    $('Home').value = d.home;
+    if ($('Home').value===inputBefore) $('Home').value = d.home;
     filter();
   } catch (e) {
     if (my === version) status(e.message);
   }
 }
 async function showLibrary(scene) {
+  const openingVersion=++version;
+  const inputBefore=$('Home').value;
   $('Dialog').showModal();
   try {
-    settings = await api('library-settings');
-    $('Home').value = settings.home;
+    const savedSettings = await api('library-settings');
+    if (openingVersion!==version || !$('Dialog').open) return;
+    settings=savedSettings;
+    if ($('Home').value === inputBefore) $('Home').value = settings.home;
     if (scene) {
       const meta = settings.currentModel ? settings : await api('info');
       $('Region').value = meta.currentRegion || meta.toolboxRegion || 'Bilibili';
@@ -134,6 +139,7 @@ $('').onclick = () => showLibrary(false);
 const currentScene = document.getElementById('currentScene');
 if (currentScene) currentScene.onclick = () => showLibrary(true);
 $('Close').onclick = () => $('Dialog').close();
+$('Dialog').addEventListener('close',()=>{ version++; });
 $('Dialog').addEventListener('cancel', e => {
   if (opening) e.preventDefault();
 });
@@ -141,6 +147,7 @@ $('Region').onchange = $('Reload').onclick = load;
 $('Query').oninput = $('Local').onchange = filter;
 $('List').onchange = select;
 $('Save').onclick = async () => {
+  ++version;
   try {
     await api('library-settings', { home: $('Home').value.trim() });
     await load();
@@ -215,7 +222,7 @@ $('Open').onclick = async () => {
     const next = new URL(result.url);
     if (next.protocol !== 'http:' || next.hostname !== '127.0.0.1')
       throw Error('无效的本地编辑器地址');
-    next.hash = request.dependencies ? (request.dependencies.sequence ? 'np' : 'cam') : 'parts';
+    next.hash = document.body.dataset.workspace==='agent'?'agent':request.dependencies?(request.dependencies.sequence?'np':'cam'):'parts';
     $('Link').href = next.href;
     $('Link').hidden = false;
     status(

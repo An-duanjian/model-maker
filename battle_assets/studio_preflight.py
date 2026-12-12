@@ -1,16 +1,21 @@
 """Structured diagnostics for the same checks used by save and export."""
 
 from contextlib import contextmanager
+from binascii import Error as Base64Error
+from json import JSONDecodeError
+from PIL import UnidentifiedImageError
 
 from PIL.Image import DecompressionBombError
 
 RULES = {
+    'renderer.invalid': ('渲染器或局部换图冲突', '请核对工程能力报告中的渲染器、材质槽、原始尺寸和重叠修改。'),
     'draft.project': (
         '草稿与当前工程不匹配',
         '请打开此草稿所属的工程，不要改工程指纹。',
     ),
     'draft.structure': ('草稿结构无效', '重新打开有效草稿，或撤销最近一次导入。'),
     'draft.empty': ('没有可导出的修改', '先应用至少一项编辑，再检查候选包。'),
+    'swap.invalid': ('动作换片无效', '在动作工作台核对目标、备用片、帧段和绑定。'),
     'part.hidden': ('部件移除设置无效', '取消该移除记录；只对可编辑原片操作。'),
     'part.locked': (
         '此原件只读',
@@ -67,6 +72,25 @@ RULES = {
 }
 
 
+def editor_message(error):
+    """Keep identifiers and known diagnostics, translate raw parser errors at the UI boundary."""
+    if isinstance(error, JSONDecodeError):
+        return f'JSON 格式错误（第 {error.lineno} 行，第 {error.colno} 列）'
+    if isinstance(error, Base64Error):
+        return '图片或附件的 Base64 数据损坏，请重新导入'
+    if isinstance(error, (UnidentifiedImageError, DecompressionBombError)):
+        return '图片无法识别或分辨率过大，请检查原图'
+    if isinstance(error, LookupError):
+        return '找不到对应的资源、字段或关键帧：' + str(error)
+    if isinstance(error, (TypeError, AttributeError, ArithmeticError)):
+        return '字段类型或数值无效，请检查输入'
+    if isinstance(error, FileNotFoundError):
+        return '找不到文件：' + str(error.filename or error)
+    if isinstance(error, PermissionError):
+        return '无法访问文件，请检查权限或文件占用：' + str(error.filename or error)
+    return str(error)
+
+
 class DraftChecks:
     """Run in fail-fast mode for legacy routes, or collect issues scoped to project objects."""
 
@@ -99,7 +123,7 @@ class DraftChecks:
                 {
                     'code': code,
                     'title': title,
-                    'message': str(error)[:400],
+                    'message': editor_message(error)[:400],
                     'hint': hint,
                     'target': (
                         {'mode': page, 'asset': asset, **fields}

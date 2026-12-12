@@ -15,6 +15,8 @@ def protect(st):
     parents = {b['spineName']: b['parent'] for b in bones}
     id_by_name = {b['spineName']: b['pathID'] for b in bones}
     rank = {b['spineName']: b['spineIndex'] for b in bones}
+    bind_index = {mid: {bid: i for i, bid in reversed(list(enumerate(m['boneTransformIDs'])))}
+                  for mid, m in st.mapping['meshes'].items()}
     blocked = set()
     shared = defaultdict(Counter)
     locked = defaultdict(set)
@@ -54,18 +56,19 @@ def protect(st):
             / max(1, (r - l if j % 2 == 0 else b - top))
             for j, val in enumerate(p['uvs'])
         ]
+        p['material'] = str(a.get('materialID', ''))
+        p['repeatUV'] = any(a.get('previewUvTileOffset') or ())
+        p['adjustedUV'] = bool(a.get('previewUvAdjusted') or min(u + v) < -1e-7 or max(u + v) > 1.0000001)
         p['inherit'] = (
             not msg
             and min(r - l, b - top) > 0
             and all(shared[p['mesh']][i] == 1 for i in ids)
             and len(ids) == len(set(ids))
-            and not a.get('previewUvAdjusted')
-            and min(u + v) >= -1e-7
-            and max(u + v) <= 1.0000001
+            and not p['adjustedUV']
         )
         # Scale about the source joint nearest the root of this piece's actual influences.
         root = min(weights, key=rank.get)
-        bp = mesh['bindPoses'][mesh['boneTransformIDs'].index(id_by_name[root])]
+        bp = mesh['bindPoses'][bind_index[p['mesh']][id_by_name[root]]]
         pivot = min(
             vs,
             key=lambda pos: sum(
@@ -78,8 +81,9 @@ def protect(st):
         while bn in parents and parents[bn] in names:
             bn = names[parents[bn]]
             blocked.add(bn)
-    for mid, m in st.mesh.items():
-        m['locked'] = sorted(locked[mid])
+    st.mesh.locked = locked
+    for p in st.pose_data['parts']:
+        p['protectedBone'] = any(b in blocked for b in p['influences'])
     st.locked_verts = locked
     st.locked_bones = blocked
     st.locked_tex = tx
@@ -128,7 +132,7 @@ def inherit_build(st, src, dest, edits):
         tid = b.clone(tex, tt)
         mt['m_Name'] = nm
         main = next(v for k, v in mt['m_SavedProperties']['m_TexEnvs'] if k == '_MainTex')
-        require(main['m_Texture'] == ref(tex.path_id), 'Not a dedicated _MainTex slot')
+        require(main['m_Texture'] == ref(tex.path_id), '该部件没有独立的 _MainTex 贴图槽')
         main.update(m_Texture=ref(tid), m_Scale={'x': 1.0, 'y': 1.0}, m_Offset={'x': 0.0, 'y': 0.0})
         mid = b.clone(mat, mt)
         by[p['mesh']].append((p, e, mid, int(a['materialID'])))
@@ -137,7 +141,7 @@ def inherit_build(st, src, dest, edits):
         t = o.read_typetree()
         d = o.read()
         ch = d.m_VertexData.m_Channels[4]
-        require(ch.format in (0, 1) and ch.dimension == 2, 'Expected ordinary float UV0')
+        require(ch.format in (0, 1) and ch.dimension == 2, '仅支持二维浮点 UV0 坐标')
         stream = MeshHandler(d).get_streams(
             d.m_VertexData.m_Channels, d.m_VertexData.m_VertexCount
         )[ch.stream]
@@ -151,7 +155,7 @@ def inherit_build(st, src, dest, edits):
         s, fmt = index_format(t)
         for j, (p, e, _, __) in enumerate(items):
             for key in part_faces(p):
-                require(key not in targets, 'Shared face')
+                require(key not in targets, '多个部件共享同一三角面')
                 targets[key] = j
             for i, (dy, dz) in zip(p['ids'], p['spanYZ']):
                 x, y, z = vpos[i]
@@ -172,7 +176,7 @@ def inherit_build(st, src, dest, edits):
         initial = len(origsubs)
         for si, sub in enumerate(origsubs):
             n = sub['indexCount']
-            require(sub['topology'] == 0 and n % 3 == 0, 'Not triangle geometry')
+            require(sub['topology'] == 0 and n % 3 == 0, '该网格含非三角形图元')
             faces = submesh_faces(index, sub, s, fmt)
             sub['firstByte'] = len(out)
             for data, face, key in faces:
@@ -180,10 +184,10 @@ def inherit_build(st, src, dest, edits):
                 if j is None:
                     out.extend(data)
                     continue
-                require(si_by.setdefault(j, si) == si, 'Part spans multiple material slots')
+                require(si_by.setdefault(j, si) == si, '此分片跨多个材质槽，无法安全写回')
                 add_indices[j].append(face)
             sub['indexCount'] = (len(out) - sub['firstByte']) // s
-        require(not targets, 'Source face mismatch')
+        require(not targets, '找不到对应的原始三角面')
         for j, faces in enumerate(add_indices):
             sub = copy.deepcopy(origsubs[si_by[j]])
             sub.update(firstByte=len(out), indexCount=len(faces) * 3)
@@ -197,7 +201,7 @@ def inherit_build(st, src, dest, edits):
             if rt['m_Mesh'] != ref(int(mid)):
                 continue
             mats = rt['m_Materials']
-            require(len(mats) == initial, 'Unexpected submesh/material layout')
+            require(len(mats) == initial, '子网格与材质槽布局不匹配')
             for j, (p, e, material, orig) in enumerate(items):
                 old = mats[si_by[j]]
                 mats.append(ref(material) if old == ref(orig) else copy.deepcopy(old))
@@ -216,7 +220,7 @@ def inherit_build(st, src, dest, edits):
             for j, (p, e, _, __) in enumerate(items)
         )
     # Add the private texture/material to the selected prefab preload range, keep all original objects.
-    b.preload_with(st.mapping['sourceRoot']['gameObjectID'], 'Missing source prefab')
+    b.preload_with(st.mapping['sourceRoot']['gameObjectID'], '找不到原始预制体')
     raw, report = b.encode()
     dest.write_bytes(raw)
     return report | {'addedObjects': list(map(str, b.added)), 'parts': summary}

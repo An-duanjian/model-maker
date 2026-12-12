@@ -8,13 +8,15 @@ assert sys.version_info[:2]==(3,13) and os.name=='nt' and struct.calcsize('P')==
 def copy(src,to):to.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(src,to)
 def text(to,s):to.parent.mkdir(parents=True,exist_ok=True);to.write_text(s,encoding='utf8')
 def replace(s,old,new):assert s.count(old)==1,old;return s.replace(old,new)
-for n in 'app.js edit_transaction.js index.html key_batch.js key_transfer.js library.js model_agent.js part_author.js render.js style.css workbench.js workbench.css'.split():copy(EDITOR/'studio-v4'/n,ed/'studio-v4'/n)
+for n in 'app.js inventory.js asset_review.js edit_transaction.js index.html key_batch.js key_transfer.js library.js agent_workspace.js model_agent.js part_author.js render.js repair.js surface_points.js attachment_fit.js rig_review.js weight_probe.js motion_editor.js style.css workspace.css workbench.html workbench.js workbench.css'.split():copy(EDITOR/'studio-v4'/n,ed/'studio-v4'/n)
+copy(EDITOR/'studio_picker.pyw', ed/'studio_picker.pyw')
+copy(EDITOR/'action_probe.py',ed/'action_probe.py')
+copy(EDITOR/'studio-v4/frame_parts.js', ed/'studio-v4/frame_parts.js')
 for n in 'ToolboxModel.dll ToolboxModel.deps.json ToolboxModel.runtimeconfig.json'.split():copy(EDITOR/'toolbox-bridge/runtime'/n,ed/'toolbox-bridge/runtime'/n)
-for n in 'contract geometry battle_assets model_observe studio_dependencies studio_layers studio_marks studio_masks studio_observation studio_planar studio_preflight studio_proposals studio_recolor studio_toolbox studio_workbench visual_studio'.split():
+for n in 'contract geometry battle_assets model_observe studio_inventory studio_renderers studio_audit studio_dependencies studio_layers studio_marks studio_masks studio_motion studio_motion_pose studio_pose_library studio_swaps studio_observation studio_planar studio_pose_compare studio_preflight studio_proposals studio_project studio_recolor studio_repair studio_toolbox studio_workbench visual_studio'.split():
     s=(EDITOR/(n+'.py')).read_text('utf8')
     if n=='contract':s=replace(s,"sys.path[:0]=[str(ROOT),str(ROOT/'deps')]","sys.path.insert(0,str(Path(__file__).resolve().parents[1]))")
     if n=='battle_assets':s=s[:s.index('\ndef pair_import(')] # web NP import/build functions only
-    if n=='visual_studio':s=replace(s,"cut=EX/'np-cutin-205420-preview'","cut=self.np/'cutin-project'")
     text(ed/(n+'.py'),s)
 copy(EDITOR/'model_agent_guide.txt',ed/'model_agent_guide.txt')
 # The project's spine_bridge is already patched for this package (analysis/README.md).

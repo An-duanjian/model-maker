@@ -87,6 +87,7 @@ async function state(page) {
     await shot('author');
 
     await open('parts');
+    await page.click('#workMenu');
     await page.click('#library');
     await page.waitForFunction(() => document.querySelector('#libraryList').options.length > 0);
     await settle(page);

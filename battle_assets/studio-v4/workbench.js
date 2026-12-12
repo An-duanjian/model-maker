@@ -2,6 +2,17 @@ const $ = id => document.getElementById(id);
 let mode = 'project',
   busy = false;
 const paths = { project: '', bundle: '' };
+function destination(agent){
+  document.body.dataset.workspace=agent?'agent':'edit';
+  const current=agent?'launchAgent':'launchEdit',other=agent?'launchEdit':'launchAgent';
+  $(current).setAttribute('aria-current','page');$(other).removeAttribute('aria-current');
+  $('destinationHint').textContent=agent?'打开后设置观察范围、导出观察包或审阅提案。':'打开后编辑角色造型、骨骼动作与演出。';
+}
+for(const [id,agent] of [['launchEdit',false],['launchAgent',true]]){
+  $(id).onclick=()=>{if(!busy){history.replaceState(null,'',agent?'#agent':location.pathname+location.search);destination(agent);}};
+}
+destination(location.hash==='#agent');
+window.addEventListener('hashchange',()=>destination(location.hash==='#agent'));
 function status(text, error = false) {
   $('openStatus').textContent = text;
   $('openStatus').dataset.error = String(error);
@@ -25,7 +36,7 @@ function lock(value) {
   busy = value;
   $('localForm').setAttribute('aria-busy', String(value));
   document
-    .querySelectorAll('.open-panel input, .open-panel button, #library')
+    .querySelectorAll('.open-panel input, .open-panel button, #library, #recentWorks, .workspaceSwitch button')
     .forEach(el => (el.disabled = value));
 }
 function select(next) {
@@ -42,9 +53,9 @@ function select(next) {
     $(id).tabIndex = selected ? 0 : -1;
   }
   $('localForm').setAttribute('aria-labelledby', project ? 'projectMode' : 'bundleMode');
-  $('modelLabel').textContent = project ? '角色工程文件夹' : '原始角色模型包文件';
+  $('modelLabel').textContent = project ? '作品或角色源工程' : '原始角色模型包文件';
   $('pathHelp').textContent = project
-    ? '选择包含 mapping.json 和 editable 文件夹的角色工程。'
+    ? '选择含 model-maker.project.json 的作品目录，或含 mapping.json 的角色源工程。'
     : '选择 FGO 原始角色 Unity 模型包（UnityFS）。导入会生成可编辑工程，不支持直接导入 PNG、Spine JSON 或宝具包。';
   $('modelPath').placeholder = project
     ? '选择文件夹，或粘贴完整路径'
@@ -121,7 +132,7 @@ $('localForm').onsubmit = async e => {
     const next = new URL(result.url);
     if (next.protocol !== 'http:' || next.hostname !== '127.0.0.1')
       throw Error('无效的本地编辑器地址');
-    next.hash = 'parts';
+    next.hash = document.body.dataset.workspace==='agent'?'agent':'parts';
     location.assign(next.href);
   } catch (error) {
     status(error.message, true);
@@ -137,5 +148,16 @@ window.addEventListener('pageshow', event => {
 api('workbench-info')
   .then(info => {
     $('outputPath').textContent = info.output;
+    if (info.recent?.length) {
+      $('recentWorks').replaceChildren(new Option('选择作品…',''),...info.recent.map(w => new Option(
+        [w.name,w.actor && '角色 '+w.actor,w.savedAt && new Date(w.savedAt*1000).toLocaleString(),
+          w.unavailable && '需要检查清单或草稿'].filter(Boolean).join(' · '),w.path)));
+      $('recentGroup').hidden=false;
+      $('recentWorks').onchange=()=>{
+        if (!$('recentWorks').value || busy) return;
+        select('project'); $('withNp').checked=false; $('npFields').hidden=true;
+        $('modelPath').value=$('recentWorks').value; $('localForm').requestSubmit();
+      };
+    }
   })
   .catch(error => status('无法连接工作台：' + error.message, true));

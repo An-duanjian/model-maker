@@ -36,7 +36,7 @@ def validate_marks(st, d, check):
                 and v.get('scope', 'single') in ('single', 'all')
                 and v.get('timing', 'tempo') in ('tempo', 'fit')
                 and (v.get('timing') != 'fit' or v.get('effect') == 'opacity')
-                and set(v) - {'effect', 'scope', 'timing'}
+                and set(v) - {'effect', 'scope', 'timing', 'visibleFrames'}
                 == {
                     'label',
                     'source',
@@ -80,6 +80,18 @@ def validate_marks(st, d, check):
                 and 0 <= v['amplitude'] <= (1 if v.get('effect') == 'opacity' else 0.5),
                 '透明度峰值限 0–100%，缩放限 0–50%，每段 1–8 次',
             )
+            if 'visibleFrames' in v:
+                window = v['visibleFrames']
+                rate = st.clip_rates[v['clip']]
+                require(v.get('effect') == 'opacity' and v.get('scope', 'single') == 'single'
+                        and isinstance(window, list) and len(window) == 2
+                        and all(type(f) is int for f in window)
+                        and 0 <= window[0] <= window[1] <= st.mapping['animations'][v['clip']]['duration'] * rate + 1e-4,
+                        '显示帧段需要单动作透明表面和动作范围内的起止整帧')
+                mo = st.actor.obj[int(st.mapping['animations'][v['clip']]['pathID'])].read_typetree()['m_MuscleClip']
+                de = mo['m_Clip']['data']['m_DenseClip']
+                require(abs(de['m_SampleRate'] - rate) < 1e-4 and abs(de['m_BeginTime'] - mo['m_StartTime']) < 1e-5
+                        and de['m_FrameCount'] > window[1], '该动作的稠密采样无法逐帧写入此显示区间')
             require(
                 type(v['triangle']) is int and 0 <= 3 * v['triangle'] < len(p['triangles']),
                 '印记中心不在网格内',
@@ -108,7 +120,7 @@ def validate_marks(st, d, check):
                 )
 
 
-def add_pulses(tree, specs):
+def add_pulses(tree, specs, windows=None):
     # Bindings partition streamed | dense | constant, not one array per bone.
     muscle = tree['m_MuscleClip']
     data = muscle['m_Clip']['data']
@@ -117,6 +129,10 @@ def add_pulses(tree, specs):
     decoded = decode_clip(tree, {})
     n = dense['m_CurveCount']
     frames = dense['m_FrameCount']
+    windows = windows or {}
+    dur = muscle['m_StopTime'] - muscle['m_StartTime']
+    require(dur > 0, '动作时长无效')
+    last_frame = round(dur * dense['m_SampleRate'])
     split = data['m_StreamedClip']['curveCount'] + n
     require(
         n
@@ -147,6 +163,7 @@ def add_pulses(tree, specs):
     # The shader applies _fade to opacity AND to its pass threshold.
     delta = []
     for h, amp, cycles, mode in specs:
+        window = windows.get(h)
         end = amp * (1 - math.cos(math.tau * cycles)) * 0.5
         if mode == 'opacity':
             new.append(
@@ -158,12 +175,14 @@ def add_pulses(tree, specs):
                     customType=22,
                 )
             )
-            delta.append({'m_Start': 0.0, 'm_Stop': end})
+            start = 0.0
+            if window is not None:
+                start = amp if window[0] == 0 else 0.0
+                end = amp if window[0] <= last_frame <= window[1] else 0.0
+            delta.append({'m_Start': start, 'm_Stop': end})
         else:
             new.append(dict(template, path=h))
             delta.extend({'m_Start': 1.0, 'm_Stop': 1.0 + end} for _ in range(3))
-    dur = muscle['m_StopTime'] - muscle['m_StartTime']
-    require(dur > 0, '动作时长无效')
     for f in range(frames):
         samples.extend(old[f * n : (f + 1) * n])
         phase = max(
@@ -173,7 +192,11 @@ def add_pulses(tree, specs):
             ),
         )
         for h, amp, cycles, mode in specs:
-            q = amp * (1 - math.cos(math.tau * cycles * phase)) * 0.5
+            window = windows.get(h)
+            if window is None:
+                q = amp * (1 - math.cos(math.tau * cycles * phase)) * 0.5
+            else:
+                q = amp if window[0] <= min(f, last_frame) <= window[1] else 0.0
             if mode == 'opacity':
                 samples.append(q)
             else:
@@ -247,7 +270,7 @@ def clone_material(b, mat, tex, tid, name, mode):
     mt = mat.read_typetree()
     mt['m_Name'] = name
     main = next(val for k, val in mt['m_SavedProperties']['m_TexEnvs'] if k == '_MainTex')
-    require(main['m_Texture'] == ref(tex.path_id), 'Unsupported source shader')
+    require(main['m_Texture'] == ref(tex.path_id), '不支持原材质的着色器')
     main.update(m_Texture=ref(tid), m_Scale={'x': 1.0, 'y': 1.0}, m_Offset={'x': 0.0, 'y': 0.0})
     # Draw after the source skin; its actual AlphaBlendSingleFlat shader depth-tests both passes.
     # Do not force an always-on-top overlay: closer hair and equipment must still occlude it.
@@ -336,6 +359,7 @@ def build_marks(st, src, dest, edits):
     b = Bundle(src, 'actor')
     summary = []
     clips = defaultdict(list)
+    windows = defaultdict(dict)
     parent_trees = {}
     bones = {x['pathID']: x for x in st.mapping['bones']}
     for key, v in edits.items():
@@ -464,6 +488,8 @@ def build_marks(st, src, dest, edits):
         pulses = pulse_cycles(st, v, mode)
         for target, cycles in pulses.items():
             clips[target].extend((crc(path), v['amplitude'], cycles, mode) for path in paths)
+            if 'visibleFrames' in v:
+                windows[target][crc(paths[0])] = v['visibleFrames']
         summary.append(
             dict(
                 scope=scope,
@@ -491,14 +517,15 @@ def build_marks(st, src, dest, edits):
                 faces=len(faces),
                 amplitude=v['amplitude'],
                 cycles=v['cycles'],
+                **({'visibleFrames': v['visibleFrames']} if 'visibleFrames' in v else {}),
             )
         )
     for clip, specs in clips.items():
         o = b.obj[int(st.mapping['animations'][clip]['pathID'])]
         t = o.read_typetree()
-        add_pulses(t, specs)
+        add_pulses(t, specs, windows.get(clip))
         b.edit(o, t)
-    b.preload_with(st.mapping['sourceRoot']['gameObjectID'], 'Prefab missing')
+    b.preload_with(st.mapping['sourceRoot']['gameObjectID'], '找不到预制体')
     raw, report = b.encode()
     dest.write_bytes(raw)
     return report | {'marks': summary, 'runtimePlaybackVerified': False}

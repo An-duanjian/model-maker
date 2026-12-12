@@ -849,6 +849,8 @@ export function openAuthor(env) {
           bary: hit.bary,
           effect,
           ...(effect === 'opacity' && old?.timing ? { timing: old.timing } : {}),
+          ...(effect === 'opacity' && old?.visibleFrames && $('Scope').value === 'single'
+            && $('Clip').value === old.clip ? {visibleFrames: old.visibleFrames} : {}),
           scope: $('Scope').value,
           clip: $('Clip').value,
           cycles: effect === 'static' ? 1 : num('Cycles'),
@@ -865,6 +867,7 @@ export function openAuthor(env) {
           angle: num('Angle'),
           scale: num('Scale'),
           depth: rigid?.depth ?? -0.01,
+          ...(Number.isFinite(rigid?.previewDepth) ? { previewDepth: rigid.previewDepth } : {}),
         };
       await env.apply(kind, key, value);
       dismiss();

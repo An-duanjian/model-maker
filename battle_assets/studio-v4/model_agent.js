@@ -38,7 +38,6 @@ export async function decodeProposal(file, basis, current) {
   const proposal = JSON.parse(await file.text());
   if (!object(proposal) || proposal.schema !== schema || proposal.project !== basis.draft.project)
     throw Error('提案格式或工程不匹配');
-  if (proposal.snapshot !== basis.id) throw Error('提案未使用此页最近的观察快照');
   if (typeof proposal.summary !== 'string' || proposal.summary.length > 1024)
     throw Error('提案说明无效');
   if (
@@ -49,7 +48,7 @@ export async function decodeProposal(file, basis, current) {
     throw Error('每份提案限 1–12 项');
   if (
     proposal.operations.some(
-      x => !object(x) || !['part.visibility', 'attachment.edit', 'attachment.add'].includes(x.op),
+      x => !object(x) || !['part.visibility', 'attachment.edit', 'attachment.add','mark.edit','action.key','action.chain','repair.apply'].includes(x.op),
     )
   )
     throw Error('提案含有不支持的建模操作');
@@ -69,14 +68,21 @@ export async function decodeProposal(file, basis, current) {
 }
 
 export function materializeProposal(draft, proposal, art, result) {
-  const next = { ...draft, hidden: { ...draft.hidden }, props: { ...draft.props } };
+  const next = { ...draft, hidden: { ...draft.hidden }, props: { ...draft.props },marks:{...draft.marks},keys:{...draft.keys} };
+  for (const [part,edits] of Object.entries(result.marks || {})) next.marks[part]={...draft.marks[part],...edits};
+  for (const [clip,channels] of Object.entries(result.keys || {})) next.keys[clip]={...draft.keys[clip],...channels};
+  for (const [clip,channels] of Object.entries(result.motionKeys || {})) {
+    if (Object.keys(channels).length) next.keys[clip]=channels;
+    else delete next.keys[clip];
+  }
+  for (const p of result.patches || []) next[p.section]={...next[p.section],[p.part]:p.value};
   for (const [part, hidden] of Object.entries(result.hidden)) {
     if (hidden) next.hidden[part] = true;
     else delete next.hidden[part];
   }
   const fresh = Object.create(null);
   for (const change of result.changes) {
-    if (change.op === 'part.visibility') continue;
+    if (!change.op.startsWith('attachment.')) continue;
     const { part, index } = change;
     let base = draft.props[part];
     if (change.op === 'attachment.add') {

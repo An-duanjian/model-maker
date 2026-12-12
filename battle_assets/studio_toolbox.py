@@ -54,8 +54,12 @@ def names(p):
     return out
 
 
+class BusyError(ValueError):
+    """Another process holds the same local resource."""
+
+
 @contextlib.contextmanager
-def model_lock(p):
+def model_lock(p, message='此模型正在另一个窗口下载或准备，请稍后再试'):
     import msvcrt
 
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -67,7 +71,7 @@ def model_lock(p):
         try:
             msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as e:
-            raise ValueError('此模型正在另一个窗口下载或准备，请稍后再试') from e
+            raise BusyError(message) from e
         try:
             yield
         finally:
@@ -307,6 +311,7 @@ class Library:
             }
 
     def session(self, folder, model, np, out, region, n, digest, seed=None, project=None):
+        from studio_observation import tool_version
         record = folder / 'session.txt'
         if record.exists():
             old = record.read_text('utf8').strip()
@@ -316,9 +321,11 @@ class Library:
                         info = json.load(r)
                     if (
                         info.get('partAuthoring')
+                        and info.get('tool',{}).get('build') == tool_version()['build']
                         and info.get('toolboxRegion') == region
                         and info.get('sourceSHA256') == digest
-                        and (project is None or info.get('project') == project)
+                        and (project is None or (info.get('project') == project
+                             and Path(info.get('output', '')).resolve() == (out / project[:16] / 'studio-v4-surface').resolve()))
                     ):
                         return old
                 except (OSError, ValueError):

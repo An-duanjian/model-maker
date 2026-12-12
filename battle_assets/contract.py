@@ -384,19 +384,19 @@ def check_event_edit(before, fields, duration, actor_states, art_names):
                 valid = art_names()
             else:
                 valid = set()
-            require(type(v) == str and v in valid, 'Unproven animation destination: ' + str(v))
+            require(type(v) == str and v in valid, '找不到可用的目标动作：' + str(v))
         else:
-            require(finite(v), k + ' must be finite')
+            require(finite(v), k + ' 必须为有限数值')
             if k == 'firetime':
-                require(0 <= v <= duration, 'Event outside sequence')
+                require(0 <= v <= duration, '事件时间超出演出范围')
             if k == 'volume':
-                require(0 <= v <= 1, 'Volume must be 0..1')
+                require(0 <= v <= 1, '音量应在 0 到 1 之间')
             if k == 'playbackSpeed':
-                require(v > 0, 'Playback speed must be positive')
+                require(v > 0, '播放速度必须大于零')
             if k in ('startTime', 'stopTime'):
-                require(v >= 0, 'Negative new clip time')
+                require(v >= 0, '动作片段时间不能小于零')
     if 'nearClipPlane' in fields:
-        require(0 < fields['nearClipPlane'] < fields['farClipPlane'], 'Invalid camera clip planes')
+        require(0 < fields['nearClipPlane'] < fields['farClipPlane'], '镜头裁切范围无效')
     if (
         'startTime' in fields
         and 'stopTime' in fields
@@ -405,7 +405,7 @@ def check_event_edit(before, fields, duration, actor_states, art_names):
             or fields['stopTime'] != before['fields']['stopTime']
         )
     ):
-        require(fields['startTime'] <= fields['stopTime'], 'Reversed clip interval')
+        require(fields['startTime'] <= fields['stopTime'], '片段开始时间不能晚于结束时间')
 
 
 def apply_edits(base, doc, art, seq, cam, images, actor=None):

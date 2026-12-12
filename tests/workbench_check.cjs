@@ -38,7 +38,7 @@ let browser, page;
     );
   const welcome = async () => {
     await page.goto(home);
-    await page.locator('#outputPath').filter({ hasText: 'editor' }).waitFor();
+    await page.locator('#outputPath').filter({ hasText: 'editor' }).waitFor({ state: 'attached' });
   };
   const loaded = async () => {
     await page.waitForURL(url => url.href !== home && url.hash === '#parts', { timeout: 120000 });
@@ -52,14 +52,12 @@ let browser, page;
   await check('empty-startup-without-samples-or-model-requests', async () => {
     assert.deepEqual(await state(), { workbench: true, loaded: false, toolboxLibrary: true });
     assert.equal(await page.locator('#gl').count(), 0);
-    assert.equal(
-      await page.getByRole('button', { name: '保存草稿', exact: true }).isDisabled(),
-      true,
-    );
-    assert.equal(
-      await page.getByRole('button', { name: '导出候选包', exact: true }).isDisabled(),
-      true,
-    );
+    for (const name of ['保存草稿','导出候选包'])
+      assert.equal(await page.getByRole('button', { name, exact: true }).count(), 0);
+    await page.click('#launchAgent');
+    assert.equal(await page.locator('#launchAgent').getAttribute('aria-current'), 'page');
+    await page.click('#launchEdit');
+    assert.equal(await page.locator('#launchEdit').getAttribute('aria-current'), 'page');
     assert.ok(!requests.some(url => /\/(draft|mesh|clip|pose|image)(\?|$)/.test(url)));
     await page.screenshot({ path: path.join(out, 'empty-desktop.png') });
   });
@@ -180,11 +178,15 @@ let browser, page;
     assert.equal((await state()).loaded, false);
   });
   await welcome();
-  await check('reopening-same-project-reuses-existing-session', async () => {
+  await check('reopening-same-project-directly-into-agent-workspace', async () => {
+    await page.click('#launchAgent');
     await page.fill('#modelPath', fixture.model);
     await page.click('#openProject');
-    await loaded();
+    await page.locator('#agentWorkspace').waitFor({timeout:90000});
+    await page.waitForFunction(() => !document.querySelector('#downloadObservation').disabled);
     assert.equal(page.url().split('#')[0], firstUrl);
+    assert.equal(new URL(page.url()).hash,'#agent');
+    assert(await page.locator('#editorMain').isHidden());
   });
   await welcome();
   await check('real-project-with-np-opens-matching-editor', async () => {
@@ -255,6 +257,7 @@ let browser, page;
     report.evidence.library = { project: info.project, region: info.toolboxRegion };
   });
   await check('existing-editor-library-keeps-new-tab-behavior', async () => {
+    await page.click('#workMenu');
     await page.click('#library');
     await page.locator('#libraryList option').filter({ hasText: '205420' }).waitFor();
     const popupPromise = page.waitForEvent('popup');
@@ -268,9 +271,10 @@ let browser, page;
   assert.deepEqual(report.errors, []);
   report.ok = true;
 })()
-  .catch(error => {
+  .catch(async error => {
     report.ok = false;
     report.failure = error.stack;
+    if (page && !page.isClosed()) report.status=await page.locator('#libraryStatus').allTextContents();
     console.error(error.stack);
   })
   .finally(async () => {

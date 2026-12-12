@@ -40,6 +40,13 @@ def actor_project(source):
 def run(model, actor, np, output, open_browser, info_file):
     from visual_studio import serve
     model = actor_project(actor) if actor else Path(model)
+    from studio_project import MANIFEST, open_work
+    if model.name == MANIFEST and model.is_file():
+        model = model.parent
+    if (model / MANIFEST).is_file():
+        if np: raise ValueError('作品清单已包含宝具工程，请留空额外的宝具路径。')
+        app = open_work(model.resolve())
+        return serve(app.model, app.np, app.output.parent.parent, open_browser, info_file, library_base=OUTPUT)
     for rel in ('mapping.json','source-manifest.json','editable/character.json','source/model.bundle','baseline/generated.json'):
         if not (model/rel).is_file(): raise ValueError(f'不是完整的模型工程：缺少 {rel}。请选择含 mapping.json 的目录。')
     if np and not (Path(np)/'edit.json').is_file(): raise ValueError('宝具工程缺少 edit.json。只编辑角色时请留空。')
@@ -60,11 +67,12 @@ def choose():
         ttk.Label(pane,text=label).grid(row=i,column=0,sticky='w',pady=(7,1));line=ttk.Frame(pane);line.grid(row=i+1,column=0,sticky='ew');line.columnconfigure(0,weight=1)
         ttk.Entry(line,textvariable=entries[key],width=58).grid(row=0,column=0,sticky='ew');ttk.Button(line,text='选目录',command=lambda:browse(key)).grid(row=0,column=1)
         if raw:ttk.Button(line,text='选资源文件',command=lambda:browse(key,True)).grid(row=0,column=2)
-    field(1,'model','模型工程（含 mapping.json），或单个角色 UnityFS 文件',True);field(3,'np','宝具 / 镜头工程（可选；含 edit.json）')
+    field(1,'model','作品目录、角色源工程，或角色 UnityFS 文件',True);field(3,'np','角色源工程的宝具 / 镜头（可选）')
     def local():
         src=Path(entries['model'].get().strip().strip('"')); np=entries['np'].get().strip().strip('"')
         if not entries['model'].get().strip() or not src.exists():return msg.showwarning('请选择资源','请选择一个模型工程目录或角色资源文件。',parent=root)
-        choice.update(mode='local',model=src if src.is_dir() else None,actor=src if src.is_file() else None,np=np or None);root.destroy()
+        project = src.is_dir() or src.name == 'model-maker.project.json'
+        choice.update(mode='local',model=src if project else None,actor=None if project else src,np=np or None);root.destroy()
     ttk.Button(pane,text='打开本地编辑器',command=local).grid(row=5,column=0,sticky='e',pady=6)
     ttk.Separator(pane).grid(row=6,column=0,sticky='ew',pady=5);ttk.Label(pane,text='外部 Toolbox 模型库（可选）').grid(row=7,column=0,sticky='w');field(8,'home','已有 Toolbox 安装目录（本包不附带）')
     lib=Library(OUTPUT)
@@ -87,8 +95,11 @@ def choose():
     ttk.Button(pane,text='打开选中模型',command=use_library).grid(row=12,column=0,sticky='e',pady=4);root.mainloop();return choice
 
 def main():
-    parser=argparse.ArgumentParser(description='FGO Battle Editor Portable');g=parser.add_mutually_exclusive_group();g.add_argument('--model',type=Path);g.add_argument('--actor',type=Path);parser.add_argument('--np',type=Path);parser.add_argument('--output',type=Path,default=OUTPUT);parser.add_argument('--no-browser',action='store_true');parser.add_argument('--info-file',type=Path);args=parser.parse_args()
+    parser=argparse.ArgumentParser(description='FGO Battle Editor Portable');g=parser.add_mutually_exclusive_group();g.add_argument('--model',type=Path);g.add_argument('--actor',type=Path);g.add_argument('--picker',action='store_true',help='打开原生选择窗口');parser.add_argument('--np',type=Path);parser.add_argument('--output',type=Path,default=OUTPUT);parser.add_argument('--no-browser',action='store_true');parser.add_argument('--info-file',type=Path);args=parser.parse_args()
     if args.model or args.actor:return run(args.model,args.actor,args.np,args.output,not args.no_browser,args.info_file)
+    if not args.picker:
+        from visual_studio import serve
+        return serve(None,None,args.output,not args.no_browser,args.info_file,empty=True)
     choice=choose()
     if not choice:return
     if choice['mode']=='local':return run(choice['model'],choice['actor'],choice['np'],args.output,True,None)

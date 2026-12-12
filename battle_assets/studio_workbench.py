@@ -43,7 +43,7 @@ def local_path(value, label, directory=True):
 
 
 def choose(kind):
-    require(kind in ('model', 'np', 'bundle'), '未知选择类型')
+    require(kind in ('model', 'np', 'bundle', 'parent'), '未知选择类型')
     executable = Path(sys.executable)
     if executable.stem.lower() == 'pythonw':
         executable = executable.with_name('python.exe')
@@ -91,13 +91,26 @@ def open_local(data, library):
     from visual_studio import Studio
 
     mode = data.get('mode', 'project')
+    app = None
+    out = library.base
     require(mode in ('project', 'bundle'), '未知打开方式')
     if mode == 'bundle':
         source = local_path(data.get('model'), '原始角色模型包', directory=False)
         require(not data.get('np'), '导入模型包时请先不指定宝具工程')
         model, np = import_actor(source, library.base), None
     else:
-        model = local_path(data.get('model'), '角色工程文件夹')
+        from studio_project import MANIFEST, open_work
+        value = data.get('model')
+        if isinstance(value, str) and Path(value.strip().strip('"\'')).name == MANIFEST:
+            model = local_path(value, '作品清单', directory=False).parent
+        else:
+            model = local_path(value, '作品或角色工程文件夹')
+        if (model / MANIFEST).is_file():
+            require(not data.get('np'), '作品清单已记录宝具工程，请取消额外宝具选择')
+            app = open_work(model)
+            model, np, out = app.model, app.np, app.output.parent.parent
+        else:
+            np = local_path(data['np'], '宝具工程文件夹') if data.get('np') else None
         for name in (
             'mapping.json',
             'editable/character.json',
@@ -105,17 +118,19 @@ def open_local(data, library):
             'source/model.bundle',
         ):
             require((model / name).is_file(), '不是完整的角色工程，缺少 ' + name)
-        np = local_path(data['np'], '宝具工程文件夹') if data.get('np') else None
-    app = Studio(model, np, library.base)
+    app = app or Studio(model, np, out)
     folder = (
         library.base
         / '本地会话'
         / hashlib.sha256(
-            (str(model) + chr(0) + str(np) + chr(0) + app.fp).encode('utf8')
+            (str(model) + chr(0) + str(np) + chr(0) + app.fp + (chr(0) + str(out) if out != library.base else '')).encode('utf8')
         ).hexdigest()
     )
     folder.mkdir(parents=True, exist_ok=True)
     url = library.session(
-        folder, model, np, library.base, None, app.id, app.man['sourceSha256'], project=app.fp
+        folder, model, np, out, None, app.id, app.man['sourceSha256'], project=app.fp
     )
+    if mode == 'project' and out != library.base:
+        from studio_project import recent_works
+        recent_works(library.base,out.parent)
     return {'url': url, 'id': app.id, 'project': app.fp, 'imported': mode == 'bundle'}

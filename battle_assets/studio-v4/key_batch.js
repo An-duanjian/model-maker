@@ -45,6 +45,25 @@ export function shiftKeys(keys, indices, frames, rate) {
     throw Error('选中点对齐整帧后重合，不能移动时间');
   return result;
 }
+// Use one time transform across tracks. Original endpoints and all unselected keys stay fixed.
+export function retimeTracks(selection,rate,delta,factor){
+  if(!selection.length || !Number.isFinite(rate) || rate<=0 || !Number.isInteger(delta) || !Number.isFinite(factor) || factor<=0)
+    throw Error('请选择关键帧并输入有效的帧偏移和正倍率');
+  let origin=Infinity;
+  for(const {keys,indices} of selection)for(const i of indices)origin=Math.min(origin,keys[i][0]*rate);
+  return selection.map(({token,keys,indices})=>{
+    const pick=new Set(indices);
+    if(pick.has(0) || pick.has(keys.length-1))throw Error(token+' 含固定首尾键');
+    const next=keys.map(([s,v],i)=>{
+      if(!pick.has(i))return [s,v];
+      const f=s*rate,desired=origin+(f-origin)*factor+delta;
+      return [Math.abs(desired-f)<1e-8?s:Math.round(desired)/rate,v];
+    });
+    if(next.some(([s],i)=>i>0 && s<=next[i-1][0]+1e-6))
+      throw Error(token+' 的键将重叠或越过相邻键，请调整偏移、倍率或选区');
+    return [token,next];
+  });
+}
 // One simultaneous pass, halfway towards the time-weighted neighbouring chord.
 export function smoothKeys(keys, indices) {
   return valueKeys(keys, indices, (v, i) => {

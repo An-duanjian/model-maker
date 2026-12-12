@@ -169,10 +169,10 @@ def add_curve_deltas(tree, changes, start, duration):
     if stream_changed:
         packed = bytearray()
         for time, records in sorted(frames.items()):
-            if not records:
-                continue
+            # Source frames include the optional empty +infinity terminator.
             packed.extend(struct.pack("<fi", time, len(records)))
             for idx, record in sorted(records.items()):
                 packed.extend(record)
+        tree["m_MuscleClipSize"] += len(packed) - 4 * len(streamed["data"])
         streamed["data"] = list(struct.unpack("<%dI" % (len(packed)//4), packed))
     return applied

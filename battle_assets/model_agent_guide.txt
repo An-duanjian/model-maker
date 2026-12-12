@@ -1,16 +1,20 @@
 Model Maker：只读脚本与 Agent 协助建模（v1）
 
-1. 在部件／骨骼页选动作并停在想观察的一帧，点击顶部「脚本 / Agent」→「下载观察快照」。
+先核对 model.json 中的 tool.build、tool.observation、tool.proposal 和 tool.operations。当前协议为 model-maker.observation/v1 与 model-maker.proposal/v1。旧包缺少字段时，按运行中编辑器的能力重新观察。
+capabilities 是工程级统计，含静态渲染器和重复 UV 提示。局部观察包可能只列出部分分片。操作前以对应分片的 canHide、canReplaceSkin 和动作 channels 为准。重复 UV 与预览校正可能重叠。
+
+1. 从顶部进入「Agent 协作」。可以沿用模型编辑中的动作与选区，或在协作区独立选择动作、帧、部件及骨骼。确认预览后下载观察快照。
    该 ZIP 含未保存的草稿效果、编辑器正交预览、部件缩略图、骨骼与动作轨道、对象的可写规则。
    下载不会保存草稿或导出 Unity 包。从没有角色动作取景的页面打开时截取当前角色动作的第 0 秒。
 2. 仅把 ZIP 和本说明（或 model_observe.py）给你选择的本地脚本／AI。不要交出编辑器 URL 或原始工程。
    ZIP 不含写入凭据、Unity 源包或整张图集；含角色美术，是否提供给外部服务由你决定。
-3. 在原编辑页、不改草稿的前提下，导入 Agent 返回的提案 JSON，看同取景的前后对照和逐项列表。
-   点击「确认应用到草稿」才发布，整份提案可一步撤销；不会自动保存或导出。刷新、编辑（即便撤销）
-   或生成另一份快照后，需要让 Agent 用新快照重做。只读 ZIP 本身仍可离线分析。
+3. 在该作品的「Agent 协作」导入提案。编辑器保存最近 64 份观察记录，可在刷新、重开或修改其他分片后重新审阅。
+   部件、贴图、挂骨或通道依赖改变时会标明操作序号。用已收藏姿势查看前后对照，整批确认后可一步撤销。
 
 Python 3.10+，只读 API／CLI 仅用标准库。示例（把路径换成你保存的文件）：
   py -X utf8 model_observe.py model-205420-observation.zip info
+  py -X utf8 model_observe.py model-205420-observation.zip parts --kind attachment --state expanded --query 近侧
+  py -X utf8 model_observe.py model-205420-observation.zip review
   py -X utf8 model_observe.py model-205420-observation.zip frame new-view.png
   py -X utf8 model_observe.py model-205420-observation.zip thumbnail PART_ID new-part.png
   py -X utf8 model_observe.py model-205420-observation.zip action wait
@@ -41,4 +45,15 @@ operations 支持 1–12 项，每个既有对象最多一项。当前只支持�
     深度为 Unity 单位。PNG 最大 2048 × 2048，保留透明背景；编辑器生成 Alpha 网格，原图宽度为 40 本地单位。
     单份最多新增 4 个 PNG；每个 Base64 不超过 8 MB，JSON 文件总上限 20 MB。只接受原始 Base64，不接受 URL。
 
-不支持自动运行脚本、解锁原件、重拓扑原始多骨网格、动作写回提案或无人确认的批量发布。
+  {"op":"mark.edit","part":"印记 ID","set":{"amplitude":0.2,"cycles":2}}
+  {"op":"action.key","clip":"wait","channel":"骨骼/rotate/value","index":0,"value":3}
+    只接受快照中 channels 列出的可写通道。whole 通道的其他键随所选键等量偏移。
+  {"op":"action.chain","clip":"wait","root":"快照中的起骨","end":"快照中的末骨","source":"base","referenceSHA256":"复制 motion.base.sha","frames":[0,30],"mode":"amplitude","strength":0.8}
+    action 动作名 --source draft、base 或 game 可读取三种来源的曲线。从 review 的 motion 读取来源指纹、动作版本及验收意见。source 可选 base（工程底包）或 game（登记的原包）。
+    frames 包含起止帧。delta 模式下 0 恢复参照、1 保留现有改动。amplitude 模式按参照起帧缩放旋转摆幅。
+    末骨须是起骨后代，省略 end 会包括整条分支。编辑器列出受影响通道和三个差异最大的姿势，确认后可整次撤销。
+  {"op":"repair.apply","part":"分片 ID","task":"任务 ID","candidate":1,"sha256":"原始候选 PNG 摘要"}
+    从 review 输出逐字取编号和摘要。候选在作品内重新验证回填，依赖改变会要求重新登记。
+  在动作台「权重与试摆」点「在协作区查看此点」，下载观察包后可用 review 读取 vertexProbe.directWeights、分片内及 Unity 顶点编号、帧段覆盖和最大偏移。frame 命令输出当前局部图，加 --worst 输出最差帧的参照／草稿对照图。
+  review 的 motion.localPoses 列出工程内的局部姿势。seamScans 中 points 按点对给出覆盖数及最差帧，nativeFrames 给出已离线回读的点位和包摘要，误差单位为模型像素。
+  frameState 的 expanded / degenerate / hidden 表示本帧投影展开、缩退或隐藏。像素遮挡结合画面和前件另行判断。

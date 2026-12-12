@@ -16,11 +16,8 @@ def pick(kind):
                 parent=root, title='选择原始角色 Unity 模型包', filetypes=[('所有文件', '*')]
             )
         else:
-            title = (
-                '选择角色工程（含 mapping.json 和 editable 文件夹）'
-                if kind == 'model'
-                else '选择宝具工程（含 edit.json 和 source 文件夹）'
-            )
+            title = {'model': '选择作品目录或角色源工程', 'np': '选择宝具工程',
+                     'parent': '选择新作品的保存位置'}[kind]
             value = filedialog.askdirectory(parent=root, title=title)
         return {'path': value or '', 'cancelled': not bool(value)}
     finally:

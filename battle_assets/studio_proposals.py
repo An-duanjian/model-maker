@@ -3,10 +3,9 @@
 from uuid import uuid4
 
 from contract import require
-from model_observe import PROPOSAL_SCHEMA
-from studio_observation import matches
+from model_observe import PROPOSAL_SCHEMA, EDIT_FIELDS, validate_operations
+from studio_observation import effective_action, mark_settings, review_snapshot, rule_parts
 
-EDIT_FIELDS = ('label', 'bone', 'x', 'y', 'angle', 'scale', 'depth')
 DEFAULTS = {'x': 0, 'y': 0, 'angle': 0, 'scale': 1, 'depth': -0.01}
 MAX_OPERATIONS = 12
 MAX_ADDITIONS = 4
@@ -26,9 +25,14 @@ def preview(app, request, key):
         and p['project'] == app.fp,
         '提案格式或工程不匹配',
     )
-    require(matches(key, d, p['snapshot']), '快照不属于当前草稿，请重新生成观察快照')
     app.validate(d)
     operations = p['operations']
+    from studio_repair import registered_repairs, registered_patch
+    repairs = registered_repairs(app) if isinstance(operations,list) and any(isinstance(o,dict) and o.get('op')=='repair.apply' for o in operations) else []
+    from studio_motion import blend, status, trajectory, with_channels
+    validate_operations(operations,p['summary'],rule_parts(app,d),app.bone_names,app.mapping['animations'],
+                        lambda clip:effective_action(app,d,clip),vetted=True,repairs=repairs,motion=status(app,d))
+    view = review_snapshot(app,key,d,p)
     require(
         isinstance(p['summary'], str) and len(p['summary']) <= 1024,
         '提案说明过长或无效',
@@ -37,9 +41,12 @@ def preview(app, request, key):
         type(operations) == list and 1 <= len(operations) <= MAX_OPERATIONS,
         '提案限 1–12 项',
     )
-    next_draft = d | {section: d[section].copy() for section in ('hidden', 'props')}
+    next_draft = d | {section: d[section].copy() for section in ('hidden', 'props','marks','keys','skins')}
     touched = set()
     hidden, props, changes = {}, {}, []
+    marks, keys = {}, {}
+    patches = []
+    used_channels, chain_clips = set(), set()
     new_count = 0
     for index, item in enumerate(operations, 1):
         require(type(item) == dict, f'第 {index} 项提案应为对象')
@@ -92,6 +99,54 @@ def preview(app, request, key):
             next_draft['props'][part] = d['props'][part] | after
             props[part] = after
             changes.append({'op': kind, 'part': part, 'before': before, 'after': after})
+        elif kind == 'repair.apply':
+            part=item['part']
+            section,value,row=registered_patch(app,d,item,repairs)
+            next_draft[section][part]=value
+            patches.append({'part':part,'section':section,'value':value})
+            changes.append({'op':kind,'part':part,'name':row['name'],'pixels':row['pixels'],'sha256':row['sha256']})
+        elif kind == 'mark.edit':
+            part = item['part']
+            before = mark_settings(d['marks'][part])
+            marks[part] = before | item['set']
+            next_draft['marks'][part] = d['marks'][part] | item['set']
+            changes.append({'op':kind,'part':part,'before':before,'after':marks[part]})
+        elif kind == 'action.chain':
+            clip=item['clip']
+            res=blend(app,next_draft,item)
+            require(not res['blocked'],'骨链含有无法写回的变化：'+', '.join(res['blocked']))
+            require(res['changed'],'骨链在所选帧段没有变化')
+            targets={(clip,t) for t in res['changed']}
+            require(not used_channels.intersection(targets),'多项操作写入同一通道')
+            used_channels.update(targets)
+            old=next_draft
+            next_draft=with_channels(old,clip,res['channels'])
+            chain_clips.add(clip)
+            tr=trajectory(app,next_draft,item)
+            prev=trajectory(app,old,item)
+            ranked=sorted(((max((sum((a-b)**2 for a,b in zip(x,y))**.5 for x,y in zip(p['draft'],q['draft']) if x and y),default=0),p['frame'])
+                           for p,q in zip(tr['samples'],prev['samples'])),reverse=True)
+            changes.append({'op':kind,'clip':clip,'root':item['root'],'end':item.get('end'),'channels':res['changed'],
+                            'source':item['source'],'referenceSHA256':item['referenceSHA256'],'frames':item['frames'],
+                            'poses':[{'clip':clip,'time':min(f/app.clip_rates[clip],app.mapping['animations'][clip]['duration']),'frame':f,'distance':dist}
+                                     for dist,f in ranked[:3]]})
+        elif kind == 'action.key':
+            clip, token, at, value = (item[k] for k in ('clip','channel','index','value'))
+            require((clip,token) not in used_channels,'多项操作写入同一通道')
+            used_channels.add((clip,token))
+            ch = effective_action(app,d,clip)['channels'][token]
+            edits = ch.get('edits',{})
+            if isinstance(edits,list):
+                before = edits[at][1]
+                changed = list(edits)
+                changed[at] = [edits[at][0],value]
+            else:
+                before = edits.get(str(at),ch['values'][at])
+                changed = ({str(i):edits.get(str(i),v)+(value-before) for i,v in enumerate(ch['values'])}
+                           if ch['whole'] else edits | {str(at):value})
+            keys.setdefault(clip,{})[token] = changed
+            next_draft['keys'][clip] = next_draft['keys'].get(clip,{}) | {token:changed}
+            changes.append({'op':kind,'clip':clip,'channel':token,'index':at,'whole':ch['whole'],'before':before,'after':value})
         elif kind == 'attachment.add':
             new_count += 1
             require(new_count <= MAX_ADDITIONS, '每份提案最多加入 4 个 PNG 附件')
@@ -137,4 +192,4 @@ def preview(app, request, key):
         else:
             raise ValueError(f'第 {index} 项不是受支持的建模操作')
     app.validate(next_draft)
-    return {'changes': changes, 'hidden': hidden, 'props': props}
+    return {'changes': changes, 'hidden': hidden, 'props': props,'marks':marks,'keys':keys,'motionKeys':{c:next_draft['keys'].get(c,{}) for c in chain_clips},'view':view,'patches':patches}

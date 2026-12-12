@@ -27,11 +27,14 @@ def group(name):
 
 def rig(doc, m, prefix):
     bones = doc['bones']
+    bone_ids = {b['name']: m['bones'][i]['pathID'] for i, b in enumerate(bones) if i < len(m['bones'])}
     parts = []
     lookup = {b['pathID']: b['spineIndex'] for b in m['bones']}
     skin = next(s['attachments'] for s in doc['skins'] if s['name'] == 'default')
     binds = {}
+    poses = {}
     for mid, mesh in m['meshes'].items():
+        poses[mid] = dict(zip(reversed(mesh['boneTransformIDs']), reversed(mesh['bindPoses'])))
         binds[mid] = {
             str(lookup[b]): [bp[k] for k in ('e20', 'e21', 'e22', 'e10', 'e11', 'e12')]
             for b, bp in zip(mesh['boneTransformIDs'], mesh['bindPoses'])
@@ -64,12 +67,12 @@ def rig(doc, m, prefix):
                 'mesh': v['meshID'],
                 'bone': slot['bone'],
                 'ids': v['vertexIDs'],
+                'previewDepth': v.get('depth'),
             }
         )
         mesh = m['meshes'][v['meshID']]
-        bone_id = m['bones'][next(bi for bi, b in enumerate(bones) if b['name'] == bn)]['pathID']
-        if bone_id in mesh['boneTransformIDs']:
-            bp = mesh['bindPoses'][mesh['boneTransformIDs'].index(bone_id)]
+        bp = poses[v['meshID']].get(bone_ids.get(bn))
+        if bp is not None:
             rest = []
             for idx in v['vertexIDs']:
                 pos = mesh['positions'][idx]
@@ -102,50 +105,55 @@ def remove_parts(src, dst, parts):
     for mid, remaining in by.items():
         obj = bundle.obj[int(mid)]
         t = obj.read_typetree()
-        raw = bytes(t['m_IndexBuffer'])
-        stride, fmt = index_format(t)
-        out = bytearray()
-        for sub in t['m_SubMeshes']:
-            start, n = sub['firstByte'], sub['indexCount']
-            require(
-                sub['topology'] == 0 and n % 3 == 0 and start + n * stride <= len(raw),
-                'Only complete triangle submeshes supported',
-            )
-            faces = submesh_faces(raw, sub, stride, fmt)
-            sub['firstByte'] = len(out)
-            for data, _, key in faces:
-                if remaining[key]:
-                    remaining[key] -= 1
-                    total += 1
-                else:
-                    out.extend(data)
-            sub['indexCount'] = (len(out) - sub['firstByte']) // stride
-        require(not +remaining, 'Unmatched source faces: cannot remove this part')
-        t['m_IndexBuffer'] = bytes(out)
+        total += remove_faces(t, remaining)
         bundle.edit(obj, t)
     raw, report = bundle.encode()
     dst.write_bytes(raw)
     return report | {'removedFaces': total}
 
 
+def remove_faces(tree, remaining):
+    raw = bytes(tree['m_IndexBuffer'])
+    stride, fmt = index_format(tree)
+    out = bytearray()
+    total = 0
+    for sub in tree['m_SubMeshes']:
+        start, n = sub['firstByte'], sub['indexCount']
+        require(sub['topology'] == 0 and n % 3 == 0 and start + n * stride <= len(raw),
+                '仅支持完整的三角形子网格')
+        faces = submesh_faces(raw, sub, stride, fmt)
+        sub['firstByte'] = len(out)
+        for data, _, key in faces:
+            if remaining[key]:
+                remaining[key] -= 1
+                total += 1
+            else:
+                out.extend(data)
+        sub['indexCount'] = (len(out) - sub['firstByte']) // stride
+    require(not +remaining, '无法匹配原始三角面，不能移除此部件')
+    tree['m_IndexBuffer'] = bytes(out)
+    return total
+
+
 def valid_prop(k, p, bones):
     require(
         re.fullmatch(r'add_[0-9a-f]{12}', k)
         and isinstance(p, dict)
-        and set(p)
+        and set(p) - {'previewDepth'}
         == {'label', 'bone', 'png', 'xy', 'uv', 'tr', 'x', 'y', 'angle', 'scale', 'depth'},
-        'Invalid prop schema',
+        '附件字段不完整或格式无效',
     )
     require(
         p['bone'] in bones and isinstance(p['label'], str) and 0 < len(p['label']) <= 96,
-        'Invalid prop name/bone',
+        '附件名称或挂骨无效',
     )
     num = lambda n: type(n) in (int, float) and math.isfinite(n) and abs(n) < 1e6
     require(
         all(num(p[k]) for k in ('x', 'y', 'angle', 'scale', 'depth'))
         and 0 < p['scale'] <= 100
-        and abs(p['depth']) <= 10,
-        'Invalid prop transform',
+        and abs(p['depth']) <= 10
+        and ('previewDepth' not in p or num(p['previewDepth']) and abs(p['previewDepth']) <= 10),
+        '附件位置、角度、尺寸或深度超出范围',
     )
     xy, uv, tr = p['xy'], p['uv'], p['tr']
     require(
@@ -157,11 +165,11 @@ def valid_prop(k, p, bones):
         and len(tr) % 3 == 0
         and all(num(x) for x in xy + uv)
         and all(type(i) == int and 0 <= i < len(xy) // 2 for i in tr),
-        'Invalid prop mesh',
+        '附件网格坐标或三角面索引无效',
     )
     raw = base64.b64decode(p['png'], validate=True)
     with Image.open(io.BytesIO(raw)) as im:
-        require(im.format == 'PNG' and max(im.size) <= 4096, 'Use a PNG at most 4096 × 4096')
+        require(im.format == 'PNG' and max(im.size) <= 4096, '请使用最大 4096 × 4096 的 PNG')
         im.verify()
 
 
@@ -169,7 +177,7 @@ def install_props(doc, props, im):
     skin = next(s['attachments'] for s in doc['skins'] if s['name'] == 'default')
     registry = []
     for k, p in props.items():
-        require(k not in skin, 'Prop name already in source')
+        require(k not in skin, '附件名称与原件重复')
         (im / (k + '.png')).write_bytes(base64.b64decode(p['png']))
         c = math.cos(math.radians(p['angle'])) * p['scale']
         s = math.sin(math.radians(p['angle'])) * p['scale']
@@ -204,7 +212,7 @@ def sequence_curves(bundle):
         i = trs[t['m_GameObject']['m_PathID']][0]
         visited = set()
         while i and i not in cont:
-            require(i not in visited, 'Timeline cycle')
+            require(i not in visited, '时间轴存在循环引用')
             visited.add(i)
             i = parents.get(i, 0)
         target = cont.get(i, '')
@@ -253,7 +261,7 @@ def apply_camera_keys(seq, changes):
     curves = sequence_curves(seq)
     for ci, ed in changes.items():
         row = curves[ci]
-        require(row['editable'], 'Not a camera curve')
+        require(row['editable'], '该曲线不属于镜头')
         o = seq.obj[int(ci)]
         ct = o.read_typetree()
         keys = ct['animationCurve']['m_Curve']
@@ -264,11 +272,11 @@ def apply_camera_keys(seq, changes):
                 key['key']
                 and math.isfinite(val)
                 and (row['prop'] != 'fieldOfView' or 1 <= val <= 179),
-                'Unsupported camera key',
+                '不支持此镜头关键帧',
             )
             ko = seq.obj[int(key['key'])]
             kt = ko.read_typetree()
-            require(kt['curve']['m_PathID'] == int(ci), 'Camera key belongs to another curve')
+            require(kt['curve']['m_PathID'] == int(ci), '此关键帧属于另一条镜头曲线')
             kt['value'] = val
             keys[i]['value'] = val
             seq.edit(ko, kt)
@@ -323,7 +331,7 @@ def bake_cutin(project, m, names):
             require(
                 prop
                 in ('m_LocalPosition', 'm_LocalRotation', 'm_LocalScale', 'localEulerAnglesRaw'),
-                'Unmapped cut-in transform',
+                '找不到宝具特写的对应变换',
             )
             tracks.append((idx, prop, b['channels']))
         frames = {mid: [] for mid in meshes}

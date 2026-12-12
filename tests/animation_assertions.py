@@ -155,6 +155,7 @@ def probe_times(duration, rate, tracks, scalars, start):
 def metadata(tree):
     tree = copy.deepcopy(tree)
     data = tree['m_MuscleClip']['m_Clip']['data']
+    tree['m_MuscleClipSize'] -= 4 * len(data['m_StreamedClip']['data'])
     data['m_StreamedClip']['data'] = []
     data['m_DenseClip']['m_SampleArray'] = []
     data['m_ConstantClip']['data'] = []
@@ -241,8 +242,9 @@ def synthetic_storage_report():
         frames.append(struct.pack('<fi', t, 2))
         for i in range(2):
             frames.append(struct.pack('<i4f', i, 0.125, -0.25, 0.5, 2 + i))
-    packed = b''.join(frames)
+    packed = b''.join(frames) + struct.pack('<fi', math.inf, 0)
     tree = {
+        'm_MuscleClipSize': 1024 + len(packed),
         'm_MuscleClip': {
             'm_Clip': {
                 'data': {
@@ -276,7 +278,7 @@ def synthetic_storage_report():
         }
     }
     edited = copy.deepcopy(baseline)
-    edited['bones']['b']['translatex'].insert(1, {'time': 0.5, 'value': 1})
+    edited['bones']['b']['translatex'].insert(1, {'time': 0.375, 'value': 1})
     edited['bones']['b']['translatey'].insert(1, {'time': 0.25, 'value': 2})
     for k in edited['bones']['b']['rotate']:
         k['value'] += 3
@@ -299,6 +301,9 @@ def synthetic_storage_report():
     }
     target = copy.deepcopy(tree)
     add_curve_deltas(target, changes_for_clip(baseline, edited, mapping), 0.25, 1)
+    written = target['m_MuscleClip']['m_Clip']['data']['m_StreamedClip']['data']
+    assert written[-2:] == [0x7f800000, 0]
+    assert target['m_MuscleClipSize'] - tree['m_MuscleClipSize'] == 28
     before, after = raw_scalars(tree), raw_scalars(target)
     reports = {}
     unchanged = all(before[i] == after[i] for i in (1, 3, 5)) and metadata(tree) == metadata(target)

@@ -1,7 +1,16 @@
+import { assetReview } from './asset_review.js';
+let openRenderer;
+import { loadRig, loadMesh, showInventory, partWindow } from './inventory.js';
 import { beginEdit } from './edit_transaction.js';
 import { renderer, bonesAt, skinned, clamp, sample, meshPreviewCache } from './render.js';
-import { sameKeys, valueKeys, shiftKeys, smoothKeys, pasteKeys } from './key_batch.js';
+import { sameKeys, valueKeys, shiftKeys, retimeTracks, smoothKeys, pasteKeys } from './key_batch.js';
 import { mirrorCandidates, planTransfer, transferSample } from './key_transfer.js';
+import { actionRow, actionSummary, drawPosePair } from './rig_review.js';
+import { observationDesk } from './agent_workspace.js';
+import { motionEditor } from './motion_editor.js';
+import { repairDialog } from './repair.js';
+import {frameGeometry} from './frame_parts.js';
+import { attachmentFit, nativeFit, editorFit, drawSeams } from './attachment_fit.js';
 const $ = id => document.getElementById(id),
   el = (name, txt) =>
     Object.assign(document.createElement(name), txt === undefined ? {} : { textContent: txt }),
@@ -21,7 +30,8 @@ const api = async (path, body) => {
         }
       : {},
   );
-  let d = await r.json();
+  let d;
+  try { d = await r.json(); } catch { throw Error('编辑器返回的数据格式无效，请重新打开工程'); }
   if (!r.ok) throw Error(d.error || r.status);
   if (path === 'draft' || path === 'save') draftTag = r.headers.get('ETag');
   return d;
@@ -72,6 +82,8 @@ let I,
   batchOpen = false,
   originalCurve = true,
   vertex = 0,
+  vertexWeights = new Map(),
+  softRadius = 0,
   brush = 14,
   color = '#e45574',
   erase = false,
@@ -81,6 +93,9 @@ let I,
   timelineView = 'curve',
   treeContext = [],
   treeSelected = null,
+  boneFocus = '', // A readable bone can be selected without any editable channel.
+  inspectedPart = '',
+  partInfluence = '',
   sheetContext = '',
   sheetGeometry = null,
   sheetGesture = null,
@@ -133,7 +148,7 @@ const drawSoon = () => scheduleDraw(true),
   drawViewSoon = () => scheduleDraw(false);
 const fr = v => Number(Number(v).toFixed(5)),
   hex = i => i.replace(/^USFGO/, '').replace(/Event$/, '');
-const error = e => set('status', '未完成：' + e.message);
+const error = e => set('status', '未完成：' + (e.message === 'Failed to fetch' ? '无法连接本地编辑器，请检查服务是否仍在运行。' : e.message));
 const modes = {
   parts: [
     '部件装配',
@@ -204,6 +219,9 @@ function stop() {
 }
 
 // View state is deliberately separate from D: navigation, folding and onion skin never edit a draft.
+function activeBone() {
+  return mode === 'bone' ? (id.split('/')[0] || boneFocus) : '';
+}
 function channelName(token) {
   const [, kind, axis] = token.split('/');
   return (
@@ -224,6 +242,10 @@ function boneChannels(bone) {
   }
   return [...result];
 }
+const sheetPins=new Set();
+const cross={on:false,selection:new Map(),basis:null,context:'',drag:null,skipped:0};
+function clearCross(){cross.selection.clear();cross.drag=null;cross.skipped=0;}
+const sheetRows=bone=>[...new Set([bone,...sheetPins])].flatMap(b=>boneChannels(b));
 function channelCount(token) {
   if (C()?.channels[token]) return keysOf(token).length;
   const [bone, kind, axis] = token.split('/'),
@@ -245,6 +267,113 @@ function chooseBoneChannel(token) {
   }
   $('assets').value = token;
   return select(token, false);
+}
+async function focusBone(name, prefer = id) {
+  if (mode !== 'bone' || !C() || !Object.hasOwn(pose.groups, name)) return;
+  boneFocus = name;
+  const channels = C().channels;
+  const sameAxis = name + '/' + prefer.split('/').slice(1).join('/');
+  const token = [sameAxis, name + '/rotate/value', ...boneChannels(name)].find(k => channels[k]);
+  if (token) return chooseBoneChannel(token);
+  $('assets').value = '';
+  return select('', false);
+}
+const boneReports = new Map();
+let shownReport = [], reportAction = '';
+const reportParts = () => new Map(pose.parts.map(p => [p.name, p]));
+function reportPartLabel(p) {
+  return p.group + ' · ' + short(p.anchor) + ' · ' + p.name.split('_').pop();
+}
+function showBonePolicy(report, action) {
+  const rows = report.actions[action];
+  if (!rows) return;
+  const projection = rows.some(r => r.reasons.includes('nonplanar-chain'));
+  set('bonePolicyNote',
+    projection && report.setupBlocker ? '基准姿势的非平面节点：' + boneLabel(report.setupBlocker)
+      : '这里只说明原生通道的写入限制；隐藏部件不会解除保护。');
+  $('bonePolicyList').replaceChildren(...rows.map(r => {
+    const [status, why] = actionRow(r), li = el('li');
+    li.dataset.mode = r.mode;
+    li.append(el('span', channelName(r.token) + ' · ' + status));
+    if (why) li.append(el('small', why));
+    return li;
+  }));
+}
+$('bonePolicyClip').onchange = () => {
+  reportAction = $('bonePolicyClip').value;
+  const report = boneReports.get(activeBone())?.report;
+  if (report) showBonePolicy(report, reportAction);
+};
+function updateBoneReport() {
+  const name = activeBone(), panel = $('boneReport');
+  panel.hidden = !name || !C() || !pose;
+  if (panel.hidden) return;
+  panel.dataset.bone = name;
+  if (!boneReports.has(name)) {
+    const entry = {};
+    boneReports.set(name, entry);
+    api('bone-report?id=' + encodeURIComponent(name)).then(
+      report => { entry.report = report; updateBoneReport(); },
+      error => { entry.error = error.message; updateBoneReport(); },
+    );
+  }
+  const entry = boneReports.get(name);
+  const sig = [name, clipName, entry.report, entry.error, D.hidden, D.masked, D.props, D.marks, D.renderers];
+  if (sig.every((v, i) => v === shownReport[i])) return;
+  if (shownReport[0] !== name || shownReport[1] !== clipName) reportAction = clipName;
+  shownReport = sig;
+  const report = entry.report;
+  $('boneReportData').hidden = !report;
+  if (!report) {
+    set('boneReportStatus', entry.error ? '无法读取骨骼诊断：' + entry.error : '正在读取影响部件…');
+    return;
+  }
+  const originals = reportParts(),
+    branch = new Set([name, ...report.descendants]),
+    items = report.parts.map(p => {
+      const part = originals.get(p.id),
+        relation = p.direct ? (p.via.length ? '直接权重＋子骨' : '直接权重') : '经子骨',
+        hidden = D.renderers?.[part.renderer]?.enabled===false ? '渲染器已隐藏' : D.hidden[p.id] ? '已移除'
+          : D.masked?.[part.maskGroup] ? '贴图已隐藏' : '';
+      return { ...p, label: reportPartLabel(part), relation, hidden };
+    });
+  const bySource = new Map(items.map(p => [p.id, p]));
+  for (const [id, p] of Object.entries(D.props))
+    if (branch.has(p.bone)) items.push({ id, label: p.label,
+      relation: p.bone === name ? '直接挂接' : '挂到子骨', via: p.bone === name ? [] : [p.bone] });
+  for (const [id, p] of Object.entries(D.marks ?? {})) {
+    const source = bySource.get(p.source);
+    if (source) items.push({ id, label: p.label, relation: '随底片 · ' + source.relation,
+      via: source.via, hidden: D.hidden[p.source] ? '底片已移除' : '' });
+  }
+  const protectedParts = report.parts.filter(p => p.protection).length;
+  set('boneReportStatus', boneLabel(name) + (protectedParts ? ` · 受 ${protectedParts} 个原件保护` : ''));
+  set('boneInfluenceTitle', '影响部件 ' + items.length + (items.length
+    ? ' · ' + items.slice(0, 2).map(p => originals.has(p.id)
+      ? originals.get(p.id).name.split('_').pop() : p.label).join('、') + (items.length > 2 ? '…' : '')
+    : ' · 无原件权重或草稿挂件'));
+  const rows = items.map(p => {
+    const li = el('li'), button = el('button', p.label);
+    li.dataset.part = p.id;
+    button.title = p.id;
+    button.onclick = () => openInfluencedPart(p.id).catch(error);
+    li.append(button, el('small', [p.relation,
+      p.via.length ? p.via.slice(0, 2).map(short).join('、') + (p.via.length > 2 ? '等' : '') : '',
+      p.hidden, p.protection].filter(Boolean).join(' · ')));
+    if (p.via.length) li.title = p.via.join('、');
+    return li;
+  });
+  $('boneInfluenceList').replaceChildren(...rows);
+  set('bonePolicyTitle', clipName + ' · ' + actionSummary(report.actions[clipName]));
+  const picker = $('bonePolicyClip');
+  picker.replaceChildren(...Object.entries(report.actions).map(([k, rs]) =>
+    new Option(k + ' · ' + actionSummary(rs), k)));
+  picker.value = reportAction;
+  showBonePolicy(report, reportAction);
+}
+async function openInfluencedPart(name) {
+  areaReset();
+  await changeMode('parts', { part: name, time: t });
 }
 function toolDetails(start, label, open = false) {
   const tool = $('tools'),
@@ -275,15 +404,16 @@ function renderBoneTree() {
       if (area && area !== group) continue;
       let channels = boneChannels(bone.name);
       const matches = s => s.toLowerCase().includes(q);
-      if (q && !matches(boneLabel(bone.name) + ' ' + bone.name))
+      if (q && !matches(boneLabel(bone.name) + ' ' + bone.name)) {
         channels = channels.filter(k => matches(k + ' ' + channelName(k)));
-      if (!channels.length && (q || boneChannels(bone.name).length)) continue;
+        if (!channels.length) continue;
+      }
       if (!groups.has(group)) groups.set(group, []);
       groups.get(group).push({ bone, channels });
       total++;
       writable += channels.filter(k => C().channels[k]).length;
     }
-    const chosen = id.split('/')[0];
+    const chosen = activeBone();
     for (const [group, bones] of groups) {
       const section = el('details'),
         heading = el('summary', group + ' · ' + bones.length);
@@ -300,6 +430,11 @@ function renderBoneTree() {
         branch.dataset.node = bone.name;
         branch.open = q ? true : (folded.get(bone.name) ?? bone.name === chosen);
         label.title = bone.name;
+        label.onclick = e => {
+          if (activeBone() === bone.name) return; // Re-click to fold/unfold.
+          e.preventDefault();
+          focusBone(bone.name).catch(error);
+        };
         branch.append(label);
         const populate = () => {
           if (branch.childElementCount > 1) return;
@@ -339,25 +474,29 @@ function renderBoneTree() {
     tree.dataset.count = total + ' 根骨骼 · ' + writable + ' 条可写通道';
   }
   set('count', tree.dataset.count ?? '');
-  if (treeSelected !== id || changed) {
-    const branch = [...tree.querySelectorAll('.bone-node')].find(
-      e => e.dataset.node === id.split('/')[0],
-    );
-    if (branch && treeSelected !== id) {
+  const selection = id || activeBone();
+  if (treeSelected !== selection || changed) {
+    const branch = [...tree.querySelectorAll('.bone-node')].find(e => e.dataset.node === activeBone());
+    if (branch && treeSelected !== selection) {
       branch.open = true;
       branch.parentElement.open = true;
       branch.ontoggle?.();
     }
     markTreeSelection();
-    if (treeSelected !== id)
+    if (treeSelected !== selection)
       requestAnimationFrame(() => {
         tree.querySelector('[aria-current="true"]')?.scrollIntoView({ block: 'nearest' });
       });
-    treeSelected = id;
+    treeSelected = selection;
   }
 }
 function markTreeSelection() {
-  for (const b of $('boneTree').querySelectorAll('[data-channel]')) {
+  const tree = $('boneTree');
+  for (const s of tree.querySelectorAll('.bone-node > summary')) {
+    if (!id && s.parentElement.dataset.node === activeBone()) s.setAttribute('aria-current', 'true');
+    else s.removeAttribute('aria-current');
+  }
+  for (const b of tree.querySelectorAll('[data-channel]')) {
     b.setAttribute('aria-current', String(b.dataset.channel === id));
     b.classList.toggle('edited', !!D.keys[clipName]?.[b.dataset.channel]);
   }
@@ -399,6 +538,8 @@ function timelineWindow() {
   overviewDraw(d);
 }
 function updateTimelineView() {
+  $('crossSelect').hidden=timelineView!=='sheet';
+  $('crossOpen').hidden=timelineView!=='sheet' || !cross.on;
   $('curve').hidden = timelineView !== 'curve';
   $('sheetViewport').hidden = timelineView !== 'sheet';
   $('sheetMode').setAttribute('aria-pressed', String(timelineView === 'sheet'));
@@ -411,6 +552,7 @@ function updateTimelineView() {
   );
 }
 function switchTimeline(next) {
+  clearCross();cross.on=false;$('crossSelect').setAttribute('aria-pressed','false');
   cancelCurveInput();
   timelineView = next;
   updateTimelineView();
@@ -439,13 +581,16 @@ $('boneLines').onclick = () => {
 function drawSheet() {
   const sheet = $('sheet'),
     bone = id.split('/')[0],
-    rows = boneChannels(bone),
+    rows = sheetRows(bone),
     rowHeight = 27,
     signature = clipName + ':' + bone + ':' + rows.join(','),
     labels = $('sheetLabels');
+  if(cross.basis!==D || cross.context!==signature){
+    clearCross();cross.basis=D;cross.context=signature;
+  }
   if (sheetContext !== signature) {
     sheetContext = signature;
-    labels.replaceChildren(el('span', '当前骨骼 · 时间 s'));
+    labels.replaceChildren(el('span', '骨骼通道 · 时间 s'));
     for (const token of rows) {
       const button = el('button', channelName(token));
       button.dataset.channel = token;
@@ -461,7 +606,7 @@ function drawSheet() {
     button.setAttribute('aria-pressed', String(button.dataset.channel === id));
     button.textContent =
       (!C().channels[button.dataset.channel] ? '🔒 ' : '') +
-      channelName(button.dataset.channel) +
+      (sheetPins.size ? short(button.dataset.channel.split('/')[0])+' · ' : '')+channelName(button.dataset.channel) +
       ' ◆' +
       channelCount(button.dataset.channel);
   }
@@ -505,7 +650,7 @@ function drawSheet() {
     }
     ctx.fillStyle = '#385057';
     ctx.fillRect(0, y + rowHeight / 2 - 1, w, 1);
-    const selected = active ? new Set(selectedKeys()) : new Set();
+    const selected = cross.on ? cross.selection.get(token) || new Set() : active ? new Set(selectedKeys()) : new Set();
     keys.forEach(([s, v], k) => {
       if (s < winStart - 1e-8 || s > winStart + winSpan + 1e-8) return;
       const x = px(s),
@@ -530,6 +675,11 @@ function drawSheet() {
     ctx.fillStyle = '#ffd17b';
     ctx.fillRect(px(t), 0, 1.5, h);
   }
+  if(cross.drag){
+    const {x,y,endX,endY}=cross.drag;
+    ctx.fillStyle='#70dfcd26';ctx.strokeStyle='#7ce0d1';
+    ctx.fillRect(x,y,endX-x,endY-y);ctx.strokeRect(x,y,endX-x,endY-y);
+  }
   sheetGeometry = {
     clip: clipName,
     bone,
@@ -546,6 +696,13 @@ function drawSheet() {
     selected: selectedKeys(),
     keys: liveKeys(),
   });
+  if(cross.on){
+    const n=[...cross.selection.values()].reduce((sum,keys)=>sum+keys.size,0);
+    $('crossOpen').disabled=!n;
+    set('curveHelp','拖框选多轨 · 点菱形选单键 · Shift 追加或移除 · 点标尺选整列');
+    set('curveReadout','已选 '+cross.selection.size+' 轨 '+n+' 键'+(cross.skipped?' · '+cross.skipped+' 个固定键已跳过':''));
+    return;
+  }
   set('channelLabel', bone ? short(bone) + ' · ' + rows.length + ' 条通道' : clipName);
   set(
     'curveReadout',
@@ -553,6 +710,73 @@ function drawSheet() {
   );
 }
 const sheet = $('sheet');
+$('crossSelect').onclick=()=>{
+  clearCross();cross.on=!cross.on;cancelCurveInput();
+  $('crossSelect').setAttribute('aria-pressed',String(cross.on));
+  updateTimelineView();drawSoon();
+};
+function finishCross(e,cancel){
+  const drag=cross.drag;if(!drag || drag.pid!==e.pointerId)return false;
+  cross.drag=null;
+  if(sheet.hasPointerCapture(e.pointerId))sheet.releasePointerCapture(e.pointerId);
+  if(!cancel && cross.basis===D && sheetGeometry?.clip===clipName){
+    const [ex,ey]=point(e,sheet);
+    const single=Math.hypot(ex-drag.x,ey-drag.y)<5,allRows=drag.y<24;
+    let hits=sheetGeometry.points.filter(p=>single?Math.abs(p.x-ex)<=7 && (allRows || Math.abs(p.y-ey)<=10):
+      p.x>=Math.min(drag.x,ex) && p.x<=Math.max(drag.x,ex) &&
+      (allRows || p.y>=Math.min(drag.y,ey) && p.y<=Math.max(drag.y,ey)));
+    if(single && hits.length){
+      const nearest=hits.reduce((a,b)=>Math.abs(b.x-ex)<Math.abs(a.x-ex)?b:a);
+      hits=allRows?hits.filter(p=>Math.abs(p.x-nearest.x)<.01):[nearest];
+    }
+    if(!drag.add)cross.selection.clear();
+    cross.skipped=0;
+    for(const p of hits){
+      const channel=C().channels[p.token];
+      if(!channel || channel.whole || p.k===0 || p.k===channelCount(p.token)-1){cross.skipped++;continue;}
+      const indices=cross.selection.get(p.token) || new Set();
+      if(drag.add && indices.has(p.k))indices.delete(p.k);else indices.add(p.k);
+      if(indices.size)cross.selection.set(p.token,indices);else cross.selection.delete(p.token);
+    }
+  }
+  drawSoon();return true;
+}
+let retimeBasis,retimeSelection,retimeClip,retimePlan;
+function previewRetime(){
+  retimePlan=null;$('retimeApply').disabled=true;
+  try{
+    if(retimeBasis!==D || retimeClip!==clipName)throw Error('草稿或动作已经变化，请重新框选。');
+    const rate=C().sampleRate;
+    const lists=retimeTracks(retimeSelection,rate,$('retimeDelta').valueAsNumber,$('retimeFactor').valueAsNumber);
+    const lines=[],changed=lists.filter(([token,keys],n)=>{
+      const {keys:prior,indices}=retimeSelection[n],ix=[...indices].sort((a,b)=>a-b);
+      const bounds=list=>[...new Set([ix[0],ix.at(-1)])].map(i=>'F'+Number((list[i][0]*rate).toFixed(2))).join('–');
+      lines.push(token+'　'+bounds(prior)+' → '+bounds(keys));
+      return !sameKeys(prior,keys);
+    });
+    $('retimeResult').textContent=lines.join('\n');
+    $('retimeApply').disabled=!changed.length;retimePlan=changed;
+  }catch(e){set('retimeResult',e.message);}
+}
+$('crossOpen').onclick=()=>{
+  stop();retimeBasis=D;retimeClip=clipName;
+  retimeSelection=[...cross.selection].map(([token,indices])=>({token,keys:keysOf(token),indices:[...indices]}));
+  $('retimeDelta').value=0;$('retimeFactor').value=1;
+  set('retimeSummary',clipName+' · '+retimeSelection.length+' 条轨道。以选区最早的键为缩放起点，然后整体平移。');
+  $('retimeDialog').showModal();previewRetime();
+};
+$('retimeDelta').oninput=$('retimeFactor').oninput=previewRetime;
+$('retimeClose').onclick=()=>$('retimeDialog').close();
+$('retimeApply').onclick=async()=>{
+  const plan=retimePlan,basis=retimeBasis,clip=retimeClip;if(!plan?.length || basis!==D || clip!==clipName)return;
+  let keys=D.keys;for(const [token,list] of plan)keys=withKeys(keys,token,list);
+  const next={...D,keys};$('retimeApply').disabled=true;
+  try{
+    await api('validate',next);
+    if(!$('retimeDialog').open || D!==basis || clipName!==clip || retimePlan!==plan)return;
+    commitDraft(next);$('retimeDialog').close();set('status','已同时调整 '+plan.length+' 条轨道，可整次撤销。');
+  }catch(e){if(retimePlan===plan){set('retimeResult',e.message);$('retimeApply').disabled=false;}}
+};
 sheet.onpointerdown = async e => {
   if (e.button !== 0 || !sheetGeometry || mode !== 'bone') return;
   const [x, y] = point(e, sheet),
@@ -561,6 +785,10 @@ sheet.onpointerdown = async e => {
   e.preventDefault();
   stop();
   sheet.focus({ preventScroll: true });
+  if(cross.on){
+    cross.drag={pid:e.pointerId,x,y,endX:x,endY:y,add:e.shiftKey || e.ctrlKey};
+    sheet.setPointerCapture(e.pointerId);return;
+  }
   if (y < 24) {
     setClock(z.start + clamp((x - z.left) / z.pw, 0, 1) * z.span);
     inspect();
@@ -608,6 +836,9 @@ sheet.onpointerdown = async e => {
   drawSoon();
 };
 sheet.onpointermove = e => {
+  if(cross.drag?.pid===e.pointerId){
+    [cross.drag.endX,cross.drag.endY]=point(e,sheet);drawSoon();return;
+  }
   const gs = sheetGesture,
     z = curveDrag;
   if (!gs || !z || e.pointerId !== gs.pid || gs.clip !== clipName || gs.channel !== id) return;
@@ -628,6 +859,7 @@ sheet.onpointermove = e => {
   }
 };
 function endSheet(e, cancel) {
+  if(finishCross(e,cancel))return;
   const gs = sheetGesture,
     z = curveDrag;
   if (!gs || gs.pid !== e.pointerId) return;
@@ -644,6 +876,7 @@ function endSheet(e, cancel) {
 sheet.onpointerup = e => endSheet(e, false);
 sheet.onpointercancel = sheet.onlostpointercapture = e => endSheet(e, true);
 sheet.ondblclick = e => {
+  if(cross.on)return;
   const z = sheetGeometry,
     [x, y] = point(e, sheet),
     row = z?.rows[Math.floor((y - 24) / 27)];
@@ -670,6 +903,10 @@ sheet.onwheel = e => {
   else $('sheetViewport').scrollTop += delta;
 };
 sheet.onkeydown = e => {
+  if(cross.on){
+    if(e.key==='Escape'){clearCross();drawSoon();}
+    return;
+  }
   if (mode !== 'bone' || !C()?.channels[id]) return;
   if (e.key === 'Escape' && sheetGesture) {
     e.preventDefault();
@@ -691,7 +928,7 @@ sheet.onkeydown = e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (['ArrowUp', 'ArrowDown'].includes(e.key)) {
     e.preventDefault();
-    const rows = boneChannels(id.split('/')[0]).filter(k => C().channels[k]),
+    const rows = sheetRows(id.split('/')[0]).filter(k => C().channels[k]),
       n = rows.indexOf(id) + (e.key === 'ArrowDown' ? 1 : -1);
     if (rows[n]) {
       chooseBoneChannel(rows[n]);
@@ -732,6 +969,40 @@ function onionFrames(tr) {
   return frames;
 }
 
+const sourceFilters = {partRenderer:['renderer','全部渲染器'], partMaterial:['material','全部材质'],
+  partTexture:['tex','全部贴图'], partReason:['lock','全部锁定原因']};
+// Session-only navigation, separate from the draft and undo history.
+const favorites = new Set();
+let recentParts = [];
+function rememberPart(key) {
+  if (mode === 'parts' && key) recentParts = [key, ...recentParts.filter(k=>k!==key)].slice(0, 24);
+}
+function selectAsset(value) {
+  rememberPart(value);
+  select(value, mode !== 'bone').catch(error);
+}
+const displayAssets = partWindow(selectAsset);
+let rigJob;
+function actorRig() {
+  return rigJob ??= loadRig(api, I.project, (n,total) => {
+    if (mode === 'parts' && total > 512) set('count', `载入 ${n} / ${total}`);
+  }).then(rig => {
+    for (const [key,[field,title]] of Object.entries(sourceFilters)) {
+      const values = [...new Set(rig.parts.map(p => p[field]).filter(Boolean))];
+      $(key).replaceChildren(new Option(title, ''), ...values.map(v => new Option(
+        field === 'tex' ? I.textures[v]?.name || v : v, v)));
+    }
+    return rig;
+  }).catch(e => { rigJob = null; throw e; });
+}
+function partPredicate() {
+  const scope = $('partScope').value;
+  const sources = Object.entries(sourceFilters).map(([key,[field]]) => [field,$(key).value]).filter(([,v])=>v);
+  return p => (!area || p.group === area) && sources.every(([field,v])=>p[field]===v) &&
+    (!scope || (scope==='editable' && !p.lock) || (scope==='skin' && p.inherit) ||
+     (scope==='locked' && p.lock) || (scope==='repeat' && p.repeatUV) ||
+     (scope==='adjusted' && p.adjustedUV) || (scope==='protected' && p.protectedBone));
+}
 function options() {
   if (mode === 'parts')
     return [
@@ -740,10 +1011,10 @@ function options() {
         .map(([k, v]) => [k, '独立印记 · ' + v.label]),
       ...Object.entries(D.props).map(([k, p]) => [k, '新增 · ' + p.label]),
       ...(pose?.parts ?? [])
-        .filter(p => !area || p.group === area)
+        .filter(partPredicate())
         .map(p => [
           p.name,
-          (D.masked?.[p.maskGroup]
+          (D.renderers?.[p.renderer]?.enabled===false ? '渲染器已隐藏 · ' : D.masked?.[p.maskGroup]
             ? '贴图已隐藏 · '
             : p.lock
               ? '锁定 · '
@@ -790,15 +1061,40 @@ function options() {
         (!C().channels[i].whole && C().channels[i].times.length >= 3 ? ' · 可塑' : ''),
     ]);
 }
+let expandedNames = new Set(), partThumbKey='', familyOptionsKey='';
+function familyOf(name) {
+  const label=D.props[name]?.label || '';
+  return D.families?.[name] || (label.includes(' · ')?label.replace(/\s+[A-Z]$/,''):'');
+}
 function list(prefer) {
   const q = $('filter').value.toLowerCase();
   let arr = options().filter(([k, v]) => (v + ' ' + k).toLowerCase().includes(q));
-  $('assets').replaceChildren(...arr.map(([k, v]) => new Option(v, k)));
-  id = arr.some(([k]) => k === prefer) ? prefer : (arr[0]?.[0] ?? '');
-  $('assets').value = id;
+  if (mode==='parts') {
+    if ($('partScope').value || Object.keys(sourceFilters).some(k=>$(k).value))
+      arr=arr.filter(([k])=>!D.props[k] && !D.marks?.[k]);
+    const saved = $('partSaved').value;
+    if (saved === 'favorite') arr = arr.filter(([key])=>favorites.has(key));
+    if (saved === 'recent') arr = arr.filter(([key])=>recentParts.includes(key))
+      .sort(([a],[b])=>recentParts.indexOf(a)-recentParts.indexOf(b));
+    const needle=$('partFamily').value.trim().toLowerCase();
+    arr=arr.filter(([k])=>(!needle || familyOf(k).toLowerCase().includes(needle)) &&
+                           (!$('partExpanded').checked || expandedNames.has(k)));
+    const families=[...new Set([...Object.values(D.families || {}),...Object.keys(D.props).map(familyOf)].filter(Boolean))].sort();
+    const key=JSON.stringify(families);
+    if (key!==familyOptionsKey) {
+      familyOptionsKey=key;
+      $('partFamilies').replaceChildren(...families.map(f=>new Option(f,f)));
+    }
+  }
+  id = mode === 'bone' && prefer === '' && boneFocus
+    ? '' : arr.some(([k]) => k === prefer) ? prefer : (arr[0]?.[0] ?? '');
+  displayAssets(arr, id, mode === 'parts' && pose?.parts.length > 512, mode === 'bone');
   set('count', `${arr.length} 项`);
   if (mode === 'bone') renderBoneTree();
 }
+for (const control of ['partFamily','partExpanded','partScope','partSaved',...Object.keys(sourceFilters)]) $(control).oninput=()=>{
+  list(id); inspect(); drawSoon();
+};
 function field(label, value, fn, { type = 'number', choices, step = 'any', name } = {}) {
   let l = el('label');
   l.className = 'field';
@@ -854,14 +1150,19 @@ function badges() {
     'skins',
     'marks',
     'masked',
-    'recolors',
+    'recolors', 'swaps', 'renderers',
   ].some(k => Object.keys(D[k] || {}).length);
-  set('dirty', D !== saved ? '● 未保存' : changes ? '草稿已保存' : '原始状态');
+  set('dirty', D !== saved ? '● 未保存' : changes || Object.keys(D.families || {}).length ? '草稿已保存' : '原始状态');
   $('undo').disabled = !undo.length;
   $('redo').disabled = !redo.length;
   $('save').disabled = opBusy || D === saved;
+  $('workMenu').disabled = opBusy;
   $('preflight').disabled = opBusy;
-  $('observe').disabled = opBusy || !clipName;
+  $('observe').disabled = opBusy || !editorReady || !clipName;
+  $('editSpace').disabled=opBusy;
+  $('nativeReview').disabled=opBusy || !clipName;
+  $('repairOpen').disabled = opBusy || !clipName;
+  $('attachFitOpen').disabled = $('motionOpen').disabled = opBusy || !clipName;
   $('build').disabled = opBusy || !changes;
 }
 // Copy only the branch being changed. Large PNG strings remain shared across history snapshots.
@@ -943,14 +1244,17 @@ async function select(v, fit = true) {
   cancelCurveInput();
   endViewInput(null, true);
   id = v;
+  if (mode === 'bone' && id) boneFocus = id.split('/')[0];
   anchor = '';
   if (fit) cam = null;
   vertex = 0;
+  vertexWeights.clear();
   keyNo = 0;
   if (mode === 'tex' && id) await imageFor(id);
   if (mode === 'mesh' && id) {
     const k = id;
-    mesh[k] ??= await api('mesh?id=' + encodeURIComponent(k));
+    mesh[k] ??= await loadMesh(k);
+    if (!pose && (Object.keys(D.skins).length || Object.keys(D.marks).length)) pose=await actorRig();
     if (mesh[k].texture) await imageFor(mesh[k].texture);
   }
   if (mode === 'np' && id) setClock(D.events[id]?.firetime ?? I.events[id].fields.firetime);
@@ -962,12 +1266,31 @@ async function select(v, fit = true) {
   inspect();
   drawSoon();
 }
-async function changeMode(m) {
+async function openTab(m) {
+  if (m === mode && (m === 'parts' || m === 'bone')) return;
+  if (mode === 'parts' && m === 'bone') {
+    const source = D.marks?.[id]?.source || id;
+    const part = pose?.parts.find(p => p.name === source);
+    const chosen = inspectedPart === id && part?.influences.includes(partInfluence);
+    const bone = D.props[id]?.bone || (chosen ? partInfluence : part?.anchor);
+    return changeMode(m, { bone, time: t });
+  }
+  if (mode === 'bone' && m === 'parts') return changeMode(m, { part: inspectedPart, time: t });
+  return changeMode(m);
+}
+async function changeMode(m, { bone, channel = '', part, time = 0 } = {}) {
   endViewInput(null, true);
   endFilmInput(null, true);
   filmView = { s: 1, x: 0, y: 0 };
   authorPick = null;
   $('newPart').hidden = m !== 'parts' || !I?.partAuthoring;
+  $('costumeFilter').hidden=m!=='parts';
+  $('stageTools').hidden=!['parts','bone'].includes(m);
+  $('assetTitle').textContent={parts:'角色部件',mesh:'模型网格',tex:'贴图资源',bone:'骨骼与通道',np:'演出事件',shot:'镜头曲线',cam:'机位列表'}[m];
+  $('mobilePanels').hidden=m==='bone';
+  if(editorReady && !agentOpen())history.replaceState(null,'','#'+m);
+  $('repairOpen').hidden = !['parts', 'bone'].includes(m);
+  $('attachFitOpen').hidden = $('motionOpen').hidden = $('repairOpen').hidden;
   $('poseMode').hidden = m !== 'bone';
   $('panView').hidden = $('panView').disabled = m === 'bone';
   if (m === 'bone') {
@@ -984,13 +1307,15 @@ async function changeMode(m) {
   mode = m;
   placeTransport(m);
   cam = null;
-  id = '';
+  id = part || '';
+  boneFocus = '';
+  $('boneReport').hidden = true;
   $('filter').value = '';
   $('tools').replaceChildren();
   $('clipBox').hidden = !['bone', 'parts', 'cam'].includes(m);
   $('groupBox').hidden = !['parts', 'bone'].includes(m);
   $('scene').hidden = !['shot', 'np', 'cam'].includes(m);
-  document.querySelector('main').classList.toggle('sequence', !$('scene').hidden);
+  $('editorMain').classList.toggle('sequence', !$('scene').hidden);
   $('transport').hidden = !['bone', 'parts', 'np', 'shot', 'cam'].includes(m);
   $('curveBox').hidden = m !== 'bone';
   set('fit', ['bone', 'parts'].includes(m) ? '显示全身' : '适应画面');
@@ -1001,31 +1326,42 @@ async function changeMode(m) {
       (m === 'bone'
         ? ' 左键仅编辑骨骼；取景平移仅限右键／中键，滚轮缩放。空格／Alt＋左拖不响应；不修改动画坐标。'
         : ' 预览平移：右键／中键拖动，空格＋左键，或开启「平移」后左拖；滚轮缩放。') +
+      (m==='parts' ? ' Shift＋单击可轮选重叠分片。' : '') +
       (['np', 'shot', 'cam'].includes(m) ? ' 上方演出画面可直接左拖；仅调整预览取景。' : ''),
   );
   previewCursors();
   set('toolTitle', modes[m][2]);
-  for (let b of $('tabs').children) b.classList.toggle('active', b.dataset.mode === m);
+  for(const b of $('tabs').querySelectorAll('[data-mode]')){
+    b.classList.toggle('active',b.dataset.mode===m);
+    if(b.dataset.mode===m)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');
+  }
+  $('compactMode').value=m;
   if (['bone', 'parts', 'shot', 'np', 'cam'].includes(m)) {
-    const cn = clipName;
+    const cn = clipName, cachedClip = clips[cn];
+    // A second tab click during loading must see the requested clip's clock.
+    $('time').max = cachedClip?.duration ?? I.clips[cn];
+    setClock(time);
+    const initialTime = t;
     const [p, c] = await Promise.all([
-      pose || api('pose'),
-      clips[cn] || api('clip?id=' + encodeURIComponent(cn)),
+      pose || actorRig(),
+      cachedClip || api('clip?id=' + encodeURIComponent(cn)),
       ...Object.keys(I.textures)
         .filter(i => i[0] === 'm')
         .map(i => imageFor(i)),
       ...Object.keys(D.vertices)
         .filter(i => !mesh[i])
         .map(async i => {
-          mesh[i] = await api('mesh?id=' + encodeURIComponent(i));
+          mesh[i] = await loadMesh(i);
           lastVerts = null;
         }),
     ]);
     pose = p;
     clips[cn] = c;
     if (seq !== rev) return;
-    $('time').max = c.duration;
-    setClock(0);
+    if (!cachedClip) {
+      $('time').max = c.duration;
+      setClock(t === initialTime ? time : t);
+    }
     setupGroups();
     if (['np', 'shot'].includes(m)) await loadFilm();
     if (seq !== rev) return;
@@ -1034,8 +1370,12 @@ async function changeMode(m) {
     $('time').max = I.duration;
     setClock(0);
   }
-  list();
-  await select(id);
+  if ((area && bone && pose.groups[bone] !== area) || (part && !options().some(([k]) => k === part)))
+    areaReset();
+  list(part);
+  if (m === 'parts' && part && part !== id) { areaReset(); list(part); }
+  if (m === 'bone' && bone) await focusBone(bone, channel);
+  else await select(id);
 }
 function currentXYZ() {
   return D.vertices[id]?.[vertex] ?? mesh[id]?.positions[vertex] ?? [0, 0, 0];
@@ -1053,15 +1393,32 @@ function nearestKey() {
   if (!ts.length) return 0;
   return ts.reduce((a, x, i) => (Math.abs(x - t) < Math.abs(ts[a] - t) ? i : a), 0);
 }
+const expandedPartSections = new Map();
+function partSection(start, label, open = true) {
+  const section = toolDetails(start, label, expandedPartSections.get(label) ?? open);
+  section.dataset.partSection = label;
+}
 function inspect() {
   if (!I) return;
   let tool = $('tools');
+  for (const section of tool.querySelectorAll('[data-part-section]'))
+    expandedPartSections.set(section.dataset.partSection, section.open);
   tool.replaceChildren();
   if (mode === 'bone') renderBoneTree();
+  if (mode === 'parts') {
+    $('favoritePart').disabled = !id;
+    $('favoritePart').setAttribute('aria-pressed', String(favorites.has(id)));
+    $('favoritePart').textContent = favorites.has(id) ? '★ 已收藏' : '☆ 收藏';
+  }
+  updateBoneReport();
   $('curveBox').hidden = mode !== 'bone';
-  set('title', id ? ($('assets').selectedOptions[0]?.textContent ?? id) : '没有匹配的资源');
+  set('title', id ? ($('assets').selectedOptions[0]?.textContent ?? id)
+    : activeBone() ? boneLabel(activeBone()) + ' · 只读查看' : '没有匹配的资源');
   if (!id) {
-    memo('没有可编辑项目。可清除筛选，或更换工程。');
+    if (activeBone()) {
+      set('toolTitle', '骨骼诊断');
+      memo('当前动作没有这根骨的可写通道。上方可查看影响部件，并逐个动作检查原因。');
+    } else memo('没有可编辑项目。可清除筛选，或更换工程。');
     return;
   }
   if (mode === 'parts') partTools();
@@ -1111,6 +1468,7 @@ function inspect() {
       x => {
         if (gesture?.tx) endViewInput(null, true);
         plane = x;
+        vertexWeights.clear();
         cam = null;
         inspect();
         drawSoon();
@@ -1134,6 +1492,9 @@ function inspect() {
       },
       { step: '1' },
     );
+    field('框选软边（投影像素）',softRadius,n=>{ softRadius=clamp(n,0,500); },{step:'1'});
+    memo('Shift＋拖动框选可写顶点，再拖动框内任一选中点。'+(vertexWeights.size?'已选 '+vertexWeights.size+' 个点（含软边）。':''));
+    if (vertexWeights.size) btn('清除顶点选择',()=>{vertexWeights.clear();inspect();drawSoon();});
     if (vertexReason(m, vertex)) {
       memo(vertexReason(m, vertex));
       return;
@@ -1142,7 +1503,8 @@ function inspect() {
       field(k, fr(v[i]), val => {
         let a = [...currentXYZ()];
         a[i] = val;
-        commit(['vertices', id, String(vertex)], a);
+        if (vertexWeights.has(vertex) && vertexWeights.size>1) commit(['vertices',id],movedVertices(vertex,a));
+        else commit(['vertices', id, String(vertex)], a);
       });
     btn(wire ? '隐藏线框' : '显示线框', () => {
       wire = !wire;
@@ -1197,6 +1559,29 @@ function inspect() {
       actions.append(...Array.from(tool.children).slice(actionsStart));
       tool.append(actions);
     }
+    const currentBone=id.split('/')[0];
+    btn(sheetPins.has(currentBone)?'从共用摄影表移除':'固定到共用摄影表',()=>{
+      if (sheetPins.has(currentBone)) sheetPins.delete(currentBone); else sheetPins.add(currentBone);
+      sheetContext=''; inspect(); drawSoon();
+    });
+    if (sheetPins.size) {
+      const axis=id.slice(id.indexOf('/'));
+      const rows=[...new Set([currentBone,...sheetPins])].map(b=>b+axis).filter(k=>C().channels[k]);
+      memo('同帧调整 · '+rows.map(k=>short(k.split('/')[0])).join('、')+'。仅处理游标位置已有的键，整轨通道会同步偏移。');
+      const offset=field('同帧增量',0,()=>{});
+      btn('一起调整当前帧',()=>{
+        const delta=offset.valueAsNumber;
+        if (!Number.isFinite(delta) || !delta) return;
+        const batch=[];
+        for (const k of rows) {
+          const i=keysOf(k).findIndex(([s])=>Math.abs(s-t)<1e-5);
+          if (i<0) continue;
+          const whole=C().channels[k].whole;
+          batch.push([k,keysOf(k).map(([s,v],j)=>[s,whole || j===i ? fr(v+delta) : v])]);
+        }
+        if (batch.length) putChannels(batch); else set('status','当前帧在这些通道上没有可调键。');
+      });
+    }
     btn('复制／镜像到其他骨骼或动作', openTransfer);
     batchTools(ch);
     if (posing) poseTools();
@@ -1217,6 +1602,47 @@ function inspect() {
     let e = I.events[id],
       f = { ...e.fields, ...D.events[id] };
     memo(`${e.class} → ${e.target || '场景目标'}`);
+    if (e.target==='/Actor' && f.animationName) {
+      const clips=I.stateClips?.[f.animationName] || [];
+      memo('角色包状态 · '+f.animationName+' · '+(clips.join('、') || '当前角色源包中缺少匹配片段'));
+      for (const name of clips) btn('打开动作 '+name,async()=>{
+        clipName=$('clips').value=name;
+        await changeMode('bone',{time:0});
+      });
+    }
+    if (e.target?.startsWith('/AllEffects/')) {
+      const named=I.trackBindings?.[e.target]==='art-prefab-name-match';
+      memo((named?'素材包同名预制体 · ':'待解析的场景目标 · ')+e.target);
+    }
+    if (f.AnimationName) {
+      const states=Object.entries(I.artStates || {}).flatMap(([controller,rows])=>
+        rows.filter(s=>s.name===f.AnimationName).map(s=>controller+' → AnimationClip '+s.clip));
+      memo('素材动作 · '+f.AnimationName+' · '+(states.join('、') || '等待匹配素材状态'));
+    }
+    if (f.animationName) {
+      const cameras=Object.entries(I.cameras).filter(([k,c])=>{
+        const use=I.cameraUsage[k.split(':')[0]+':'+c.state];
+        return use?.entries.some(entry=>entry.senders.includes(f.animationName));
+      });
+      if (cameras.length) {
+        const camera=field('Motion 同名发送状态',cameras[0][0],()=>{},{choices:cameras.map(([k,c])=>[k,c.state])});
+        btn('查看普通机位及来源',async()=>{
+          const k=camera.value; await changeMode('cam'); list(k); await select(k,false);
+        });
+      }
+    }
+    const eventTime=f.firetime;
+    const curves=Object.entries(I.sceneCurves).filter(([,c])=>c.editable && c.keys.length &&
+      (c.target===e.target || (c.target.startsWith('/Cameras/') && c.keys[0].time<=eventTime && eventTime<=c.keys.at(-1).time)));
+    if (curves.length) {
+      const which=field('相关序列曲线',curves[0][0],()=>{},{choices:curves.map(([k,c])=>[k,
+        (c.target===e.target?'同目标':'同时间段')+' · '+c.target+' · '+shotName(c)])});
+      btn('转到此曲线',async()=>{
+        const k=which.value; await changeMode('shot',{time:eventTime}); list(k); await select(k,false);
+        const keys=I.sceneCurves[k].keys; shotKey=keys.reduce((n,v,i)=>Math.abs(v.time-eventTime)<Math.abs(keys[n].time-eventTime)?i:n,0);
+        setClock(eventTime); inspect(); drawSoon();
+      });
+    }
     let labels = {
       firetime: '触发时间 / 秒',
       playbackSpeed: '播放速度',
@@ -1231,7 +1657,7 @@ function inspect() {
     for (let [k, val] of Object.entries(f)) {
       let choices =
         k === 'animationName'
-          ? Array.from(new Set([val, ...Object.keys(I.clips)])).map(n => [n, n])
+          ? Array.from(new Set([val, ...(I.actorStates || [])])).map(n => [n, n])
           : undefined;
       field(
         labels[k] || k,
@@ -2052,14 +2478,15 @@ function initWindow() {
 function placeTransport(m) {
   const bone = m === 'bone',
     tr = $('transport');
-  document.querySelector('main').classList.toggle('bone-layout', bone);
+  $('editorMain').classList.toggle('bone-layout', bone);
   $('assets').hidden = bone;
+  $('partWindow').hidden = true;
   $('boneTree').hidden = $('boneLegend').hidden = !bone;
   $('onionSkin').hidden = $('boneLines').hidden = !bone;
   $('onionLegend').hidden = !bone || !onionSkin || !C()?.channels[id];
   updateTimelineView();
   if (bone) $('dockTransport').append(tr);
-  else $('hint').before(tr);
+  else $('hint').parentElement.before(tr);
   $('curveBox').hidden = !bone;
   curveGeom = null;
   curvePts = [];
@@ -2337,8 +2764,34 @@ const editPreview = z => z.tx.read(editSource(z.op));
 const validEditNumber = n => Number.isFinite(n) && Math.abs(n) < 1e10;
 function activeMeshPreview() {
   const xyz = gesture?.op === 'vertex' ? editPreview(gesture) : null;
+  if (xyz && vertexWeights.size>1 && vertexWeights.has(vertex))
+    return previewMesh.project(mesh[id],plane,movedVertices(vertex,xyz),null);
   const live = xyz ? { vertex, xyz } : null;
   return previewMesh.project(mesh[id], plane, D.vertices[id], live);
+}
+function movedVertices(pivot, xyz) {
+  const edits={...D.vertices[id]}, positions=mesh[id].positions, origin=edits[pivot] || positions[pivot];
+  const strength=vertexWeights.get(pivot) || 1;
+  for (const [index,weight] of vertexWeights) {
+    if (vertexReason(mesh[id],index)) continue;
+    const point=(edits[index] || positions[index]).map((v,k)=>v+(xyz[k]-origin[k])*weight/strength);
+    if (!point.every(validEditNumber)) throw Error('顶点坐标超过范围');
+    edits[index]=point;
+  }
+  return edits;
+}
+function finishVertexBox(z) {
+  const {xy}=activeMeshPreview(), weights=new Map(), m=mesh[id];
+  const x0=Math.min(z.x,z.endX),x1=Math.max(z.x,z.endX),y0=Math.min(z.y,z.endY),y1=Math.max(z.y,z.endY);
+  for (let i=0;i<xy.length;i+=2) {
+    const [x,y]=map(xy[i],xy[i+1]);
+    const distance=Math.hypot(Math.max(0,x0-x,x-x1),Math.max(0,y0-y,y-y1));
+    if ((distance===0 || distance<softRadius) && !vertexReason(m,i/2))
+      weights.set(i/2,distance===0?1:1-distance/softRadius);
+  }
+  vertexWeights=weights;
+  if (weights.size) vertex=weights.keys().next().value;
+  inspect(); drawSoon();
 }
 // Only a click needs to inspect all vertices, using the current camera and the same 15px radius.
 function pickMeshVertex(x, y) {
@@ -2357,6 +2810,7 @@ function pickMeshVertex(x, y) {
 }
 
 function draw(redrawTimeline = true) {
+  if(agentOpen())return;
   drawPreview(redrawTimeline);
   view.dataset.viewport = JSON.stringify({
     mode,
@@ -2383,7 +2837,7 @@ function drawPreview(redrawTimeline) {
   gizmo = poseHandle = null;
   delete view.dataset.poseHandle;
   if (mode === 'bone' && redrawTimeline) timelineView === 'sheet' ? drawSheet() : graph();
-  if (!id && mode !== 'parts') return;
+  if (!id && mode !== 'parts' && !activeBone()) return;
   if (['np', 'shot', 'cam'].includes(mode)) drawFilm();
   if (mode === 'shot') {
     drawShot();
@@ -2453,10 +2907,14 @@ function drawPreview(redrawTimeline) {
       circle(x, y, 5, '#ffc56f');
       text('#' + vertex, x + 7, y - 4);
     }
+    for (const [i,w] of vertexWeights) circle(...map(part.xy[i*2],part.xy[i*2+1]),2+w,'#84eadb');
+    if (gesture?.op==='vertexBox') {
+      const z=gesture; g.strokeStyle='#84eadb'; g.strokeRect(z.x,z.y,z.endX-z.x,z.endY-z.y);
+    }
     set('stamp', `${plane[0]} / ${plane[1]} · 顶点 ${vertex}`);
     return;
   }
-  if ((mode === 'parts' || (mode === 'bone' && C()?.channels[id])) && pose && C()) {
+  if (['parts', 'bone'].includes(mode) && pose && C()) {
     let tr = patchedTracks(),
       live = liveLists();
     if (live.length) {
@@ -2475,11 +2933,26 @@ function drawPreview(redrawTimeline) {
       }
       replaceKeys(tr, moved);
     }
-    const ghosts = mode === 'bone' && onionSkin ? onionFrames(tr) : [];
+    const ghosts = mode === 'bone' && onionSkin && C().channels[id] ? onionFrames(tr) : [];
     if (!ghosts.length) delete view.dataset.onionState;
     mat = bonesAt(pose, tr, t);
     let parts = costume(mat);
-    frameModel(parts);
+    if (mode==='parts') {
+      if ($('partExpanded').checked) {
+        const names=new Set(parts.filter(p=>frameGeometry(p,D.props[p.name] && mat[pose._idx[D.props[p.name].bone]]).state==='expanded').map(p=>p.name));
+        if (names.size!==expandedNames.size || [...names].some(n=>!expandedNames.has(n))) {
+          expandedNames=names; const previous=id; list(id); if (previous!==id) inspect();
+        }
+      }
+      const key=[id,clipName,Math.floor(t*12),draftRevision,Object.keys(img).length].join('/');
+      if (key!==partThumbKey) {
+        partThumbKey=key;
+        const row=parts.find(p=>p.name===id), thumb=$('partThumb');
+        fittingLayer(thumb,row?[row]:[],observationCamera(row?[row]:[],thumb.width,thumb.height));
+        thumb.title=row ? '当前帧单层 · '+id : '本帧隐藏';
+      }
+    }
+    const collapsed = frameModel(parts);
     if (gpu) {
       wc.style.visibility = 'visible';
       gpu(parts, img, cam, w, h);
@@ -2488,7 +2961,7 @@ function drawPreview(redrawTimeline) {
       paintSelection(parts, id);
       set(
         'stamp',
-        D.marks?.[id]
+        collapsed ? `当前帧没有展开的部件，请切换帧或动作${clipName==='wait' && I.clips.wait02 ? '，可试 wait02' : ''}` : D.marks?.[id]
           ? '独立印记 · ' + D.marks[id].label
           : D.props[id]
             ? '新增附件 · 拖动亮色手柄定位'
@@ -2499,12 +2972,13 @@ function drawPreview(redrawTimeline) {
     for (const frame of ghosts)
       for (const part of frame.parts)
         outline(part, null, frame.time < t ? '#5fdad84a' : '#f6a35c45');
-    highlightBranch(parts, id.split('/')[0]);
+    const chosen = activeBone();
+    highlightBranch(parts, chosen);
     for (let i = 0; i < mat.length; i++) {
       let b = pose.bones[i],
         v = mat[i],
         [x, y] = map(v[4], v[5]),
-        sel = id.startsWith(b.name + '/');
+        sel = b.name === chosen;
       if (x >= 0 && x < W && y >= 0 && y < H) hit.push({ k: b.name, x, y });
       if (boneLines || !gpu || sel) {
         let par = mat[pose._idx[b.parent]];
@@ -2515,8 +2989,10 @@ function drawPreview(redrawTimeline) {
         circle(x, y, sel ? 5 : 1.5, sel ? '#ffd88a' : '#acdbd1');
       }
     }
-    if (posing) drawPose();
-    else drawGizmo();
+    if (C().channels[id]) {
+      if (posing) drawPose();
+      else drawGizmo();
+    }
     set('stamp', gpu ? '贴图蒙皮 · 二维投影预览' : '骨架预览 · WebGL 不可用');
   }
 }
@@ -2819,7 +3295,7 @@ function pointerStart(e) {
     return;
   }
   if (mode === 'parts') {
-    partPick(x, y);
+    partPick(x, y,e.shiftKey);
     return;
   }
   if (mode === 'shot') {
@@ -2841,9 +3317,11 @@ function pointerStart(e) {
     paint(x, y);
   }
   if (mode === 'mesh') {
+    if (e.shiftKey) { gesture={op:'vertexBox',x,y,endX:x,endY:y}; return; }
     const picked = pickMeshVertex(x, y);
     if (picked < 0) return;
     vertex = picked;
+    if (!vertexWeights.has(picked)) vertexWeights.clear();
     if (vertexReason(mesh[id], vertex)) {
       inspect();
       drawSoon();
@@ -2909,20 +3387,13 @@ function pointerStart(e) {
       drawSoon();
       return;
     }
-    let v = nearest(
-      x,
-      y,
-      hit.filter(v => C().channels[v.k + '/rotate/value'] || C().channels[v.k + '/translate/x']),
-    );
+    const writable = hit.filter(v => C().channels[v.k + '/rotate/value'] || C().channels[v.k + '/translate/x']);
+    const v = boneLines ? nearest(x, y, hit) : nearest(x, y, writable);
     if (v) {
-      let tok = C().channels[v.k + '/rotate/value'] ? v.k + '/rotate/value' : v.k + '/translate/x';
-      $('filter').value = '';
-      area = '';
-      $('group').value = '';
-      list(tok);
-      keyNo = nearestKey();
-      inspect();
-      drawSoon();
+      areaReset();
+      // Refresh the options before targeting a bone outside the current filter.
+      list(id);
+      focusBone(v.k).catch(error);
     }
   }
 }
@@ -2957,7 +3428,9 @@ function pointerMove(e) {
   }
   let [x, y] = point(e),
     z = gesture;
-  if (z.op === 'prop') {
+  if (z.op==='vertexBox') {
+    z.endX=x; z.endY=y;
+  } else if (z.op === 'prop') {
     let [u, v] = unmap(x, y),
       off = unbone(z.m, u, v);
     z.dx = off[0] - z.ax;
@@ -2999,6 +3472,7 @@ function endGesture(cancel = false) {
   let z = gesture;
   gesture = null;
   if (!z) return;
+  if (z.op==='vertexBox') { if (!cancel) finishVertexBox(z); else drawSoon(); return; }
   if (z.op === 'pan') {
     if (cancel && cam) {
       cam.x = z.cx;
@@ -3029,6 +3503,7 @@ function endGesture(cancel = false) {
     else if (
       z.tx.finish(editSource(z.op), p => {
         if (z.op === 'pose') putPose(z.plan, p.deltas);
+        else if (vertexWeights.size>1 && vertexWeights.has(z.vertex)) commit(['vertices',z.mesh],movedVertices(z.vertex,p));
         else commit(['vertices', z.mesh, String(z.vertex)], p);
       })
     )
@@ -3132,6 +3607,7 @@ filmCanvas.onwheel = e => {
   drawSoon();
 };
 window.addEventListener('keydown', e => {
+  if (agentOpen()) return;
   if (e.key === 'Escape' && !authorPick && (gesture?.op === 'pan' || gesture?.tx || filmGesture)) {
     e.preventDefault();
     endViewInput(null, true);
@@ -3414,7 +3890,7 @@ overview.onpointerup =
 $('foldTools').onclick = () => {
   let open = document.querySelector('.inspector').classList.toggle('expanded');
   $('foldTools').setAttribute('aria-expanded', String(open));
-  set('foldTools', open ? '收起关键帧属性 ▴' : '关键帧属性 ▾');
+  set('foldTools', open ? '收起骨骼与关键帧 ▴' : '骨骼与关键帧 ▾');
 };
 
 $('panView').onclick = () => {
@@ -3443,17 +3919,24 @@ $('poseMode').onclick = () => {
   inspect();
   drawSoon();
 };
-$('assets').onchange = () => select($('assets').value, mode !== 'bone').catch(error);
+$('favoritePart').onclick = () => {
+  if (!id || mode !== 'parts') return;
+  if (favorites.has(id)) favorites.delete(id); else favorites.add(id);
+  list(id); inspect(); drawSoon();
+};
+$('assets').onchange = () => selectAsset($('assets').value);
 $('filter').oninput = () => {
+  if (!I || !D) return;
   let old = id;
   list(old);
   if (old !== id) select(id, false).catch(error);
   else inspect();
 };
 $('clips').onchange = () => {
+  const keep = mode === 'bone' ? { bone: activeBone(), channel: id } : undefined;
   clipName = $('clips').value;
   lastTracks = null;
-  changeMode(mode).catch(error);
+  changeMode(mode, keep).catch(error);
 };
 $('time').oninput = () => {
   stop();
@@ -3513,7 +3996,7 @@ $('importPng').onchange = async e => {
   }
 };
 async function locatePreflight(target) {
-  const tab = [...$('tabs').children].find(b => b.dataset.mode === target.mode && !b.disabled);
+  const tab = $('tabs').querySelector('[data-mode="'+target.mode+'"]:enabled');
   if (!tab) return false;
   if (target.mode === 'bone') {
     if (!Object.hasOwn(I.clips, target.clip)) return false;
@@ -3528,6 +4011,7 @@ async function locatePreflight(target) {
     // Read-only channels are shown in the tree but deliberately cannot become edit targets.
     $('filter').value = id.split('/')[0];
     renderBoneTree();
+    await focusBone(id.split('/')[0]);
     const node = [...$('boneTree').querySelectorAll('[data-channel]')].find(
       b => b.dataset.channel === id,
     );
@@ -3537,6 +4021,7 @@ async function locatePreflight(target) {
     node.scrollIntoView({ block: 'center' });
     return true;
   }
+  if (mode === 'parts') { areaReset(); list(id); }
   if (![...$('assets').options].some(o => o.value === id)) return false;
   $('assets').value = id;
   await select(id);
@@ -3602,8 +4087,203 @@ function showPreflight(report, version) {
   }
   if (report.omitted)
     list.append(el('li', '还有 ' + report.omitted + ' 项。请先修正已列问题再重查。'));
+  $('preflightCompare').hidden = !clipName || !(report.ok ||
+    (!report.omitted && report.issues.length === 1 && report.issues[0].code === 'draft.empty'));
+  $('preflightCompare').onclick = () => {
+    dialog.close();
+    if (version !== draftRevision) return error(Error('草稿已改变，请重新预检'));
+    openPoseComparison();
+  };
   dialog.showModal();
 }
+
+let compareBone = '', bookmarks = [], comparison = null, shownPose = 0;
+async function openPoseComparison(frame) {
+  if (opBusy || !clipName) return;
+  compareBone = activeBone();
+  const picker = $('poseCompareClip');
+  picker.replaceChildren(...Object.keys(I.clips).map(name => new Option(name, name)));
+  picker.value = frame?.clip ?? clipName;
+  $('poseCompareTime').value = frame?.time ?? (['bone', 'parts', 'cam'].includes(mode) ? t : 0);
+  try { bookmarks = await api('pose-bookmarks'); }
+  catch (e) { error(e); return; }
+  showBookmarks();
+  $('poseCompareDialog').showModal();
+  const reference = frame?.baseline;
+  const requested = reference && (reference.clip !== frame.clip || reference.time !== frame.time)
+    ? [reference,{clip:frame.clip,time:frame.time}] : null;
+  await runPoseComparison(frame?.frames || requested || false);
+  if (frame?.points && comparison) {
+    const result=comparison,draft=D,base=result.frames[0].native;
+    result.seams=frame.points;
+    const scanned=result.frames.map(({native})=>({clip:native.clip,time:native.time,actorSHA256:native.sha256,
+      points:frame.points.map(({id,label,pins})=>({id,label,measure:nativeFit(base,native,result.assets,pins)}))}));
+    $('poseFocus').value=frame.part;
+    showComparison(Math.max(0,result.frames.findIndex(({native:f})=>f.clip===frame.clip && Math.abs(f.time-frame.time)<1e-6)));
+    try{await api('seam-review',{draft,scan:{...frame.seamReport,nativeFrames:scanned}});}
+    catch(e){if(comparison===result)set('poseCompareStatus',$('poseCompareStatus').textContent+' · 接缝报告保存失败 '+e.message);}
+  }
+}
+function showBookmarks() {
+  $('poseBookmarks').replaceChildren(...bookmarks.map((f, i) => {
+    const b = el('button', f.clip + ' · ' + Number(f.time.toFixed(4)) + ' s ×');
+    b.title = '移除此姿势';
+    b.onclick = () => storeBookmark(f,'remove');
+    return b;
+  }));
+  $('poseBatch').disabled = opBusy || !bookmarks.length;
+}
+async function storeBookmark(frame,action) {
+  poseComparePending(true);
+  try { bookmarks = await api('pose-bookmarks',{...frame, action}); }
+  catch(e) { set('poseCompareStatus',e.message); }
+  finally { poseComparePending(false); }
+  showBookmarks();
+}
+function poseComparePending(busy) {
+  opBusy = busy;
+  badges();
+  for (const k of ['poseCompareSample','poseCompareClip','poseCompareTime','poseRemember'])
+    $(k).disabled = busy;
+  $('poseBatch').disabled = busy || !bookmarks.length;
+  for (const b of $('poseBookmarks').children) b.disabled = busy;
+}
+function resetPoseComparison(message) {
+  comparison = null;
+  $('poseSamples').replaceChildren();
+  $('poseCompareResult').hidden = true;
+  set('poseCompareStatus', message);
+}
+const angleOfProjectedX = m => Math.hypot(m[0], m[2]) < 1e-8 ? null : Math.atan2(m[2], m[0]) * 180 / Math.PI;
+function showComparison(index) {
+  if (!comparison) return;
+  shownPose = index;
+  const { frames, assets, source, images } = comparison, { native, selected, editor } = frames[index];
+  const overrides = {};
+  for (const [k, a] of Object.entries(assets)) overrides[k] = {
+    tr: a.tr, uv: a.uv, tex: 'candidate:' + k, opacity: native.opacity[k],
+  };
+  const focus = $('poseFocus').value;
+  const metrics = drawPosePair({ canvases: [$('poseCompareEditor'), $('poseCompareNative')],
+    editor, native: native.positions, overrides, bones: selected, focus, fit: observationCamera,
+    draw: (rows,ctx,map,camera) => fittingLayer(ctx.canvas,rows,camera,images) });
+  set('poseCompareNativeTitle', source === 'original' ? '原生源包采样（角色无修改）' : '原生候选采样');
+  const sampleAt = native.clip + ' · ' + Number(native.time.toFixed(7)) + ' s · 帧 '
+    + Number((native.time * clips[native.clip].sampleRate).toFixed(5));
+  set('poseCompareStatus', sampleAt + ' · 已离线回读 · ' + (index+1) + ' / ' + frames.length);
+  const worst = metrics.worstPart ? '（' + metrics.worstPart + '）' : '';
+  set('poseCompareMetrics', metrics.matched + ' 片 · ' + metrics.vertices + ' 个配对顶点 · 均方根偏差 '
+    + metrics.rms.toFixed(3) + ' px · 最大 ' + metrics.max.toFixed(3) + ' px' + worst);
+  let text = '';
+  if (selected.every(Boolean)) {
+    const [a, b] = selected, axis = selected.map(angleOfProjectedX);
+    const display = m => '(' + m[4].toFixed(3) + ', ' + m[5].toFixed(3) + ')';
+    text = boneLabel(compareBone) + '（黄色）· 原点 ' + display(a) + ' → ' + display(b)
+      + ' · 偏差 ' + Math.hypot(a[4]-b[4],a[5]-b[5]).toFixed(3) + ' px';
+    if (axis.every(a => a !== null)) text += ' · 投影 X 轴角 ' + axis.map(x => x.toFixed(2)+'°').join(' → ');
+  }
+  set('poseCompareBone',text);
+  const notes = Object.entries({...native.issues,...metrics.issues}).map(([k,msg]) => k + ' · ' + msg);
+  if(comparison.seams){
+    const seamPoints=comparison.seams.map(({id,label,pins})=>({id,label,measure:nativeFit(frames[0].native,native,assets,pins)}));
+    drawSeams($('poseCompareNative'),metrics.camera,seamPoints);
+    drawSeams($('poseCompareEditor'),metrics.camera,comparison.seams.map(({pins})=>({measure:editorFit(frames[0].editor,editor,pins)})));
+    for(const [i,p] of seamPoints.entries())notes.push((p.measure?'原生接点偏移 '+p.measure.distance.toFixed(4)+' 模型像素':'原生接点不可测量')+' · '+(i+1)+' '+p.label);
+  }
+  if (focus && Object.hasOwn(metrics.partMax,focus)) notes.unshift('本片最大顶点偏差 ' + metrics.partMax[focus].toFixed(3) + ' px');
+  if (Number.isFinite(native.opacity[focus])) {
+    const editorOpacity=editor.find(r=>r.name===focus)?.opacity ?? 1;
+    notes.unshift('显示强度 · 编辑器 '+editorOpacity.toFixed(3)+' / 原生 '+native.opacity[focus].toFixed(3));
+  }
+  if (assets[focus]) {
+    const a = assets[focus], label = D.props[focus]?.label || D.marks[focus]?.label || focus;
+    notes.unshift(label + ' · 回读影响骨 ' + a.bones.join('、') + ' · Mesh ' + a.mesh + ' · Texture2D ' + a.texture);
+  }
+  set('posePartDetails',notes.join('\n'));
+  const result = $('poseCompareResult');
+  Object.assign(result.dataset,{source,sha256:native.sha256,clip:native.clip,time:native.time});
+  result.hidden = false;
+  for (const [i,b] of Array.from($('poseSamples').children).entries()) b.setAttribute('aria-pressed',String(index===i));
+}
+async function runPoseComparison(batch = false) {
+  const dialog = $('poseCompareDialog');
+  if (opBusy || !dialog.open) return;
+  const frames = Array.isArray(batch) ? batch : batch ? bookmarks.slice() : [{clip:$('poseCompareClip').value,time:$('poseCompareTime').valueAsNumber}];
+  const snapshot = D, version = draftRevision;
+  const current = () => {
+    if (!dialog.open || version !== draftRevision || snapshot !== D) throw Error('草稿或对比窗口已变化，请重新采样');
+  };
+  resetPoseComparison('正在回读角色包并采样姿势…');
+  poseComparePending(true);
+  try {
+    for (const {clip:name,time} of frames) {
+      const clip = await loadActorSample(name,snapshot,current);
+      if (!Number.isFinite(time) || time < 0 || time > clip.duration) throw Error(name + ' 采样时刻超出 0 至 ' + clip.duration + ' 秒');
+    }
+    const data=await api('pose-compare',{draft:snapshot,...(batch?{frames:frames.slice(0,12)}:frames[0])});
+    current();
+    for(let i=12;i<frames.length;i+=12){
+      const next=await api('pose-compare',{draft:snapshot,frames:frames.slice(i,i+12)});current();
+      if(next.frames.some(f=>f.sha256!==data.frames[0].sha256))throw Error('分批采样期间候选包发生变化，请重新对比。');
+      data.frames.push(...next.frames);
+    }
+    const images = {...img};
+    for (const [k,a] of Object.entries(data.assets)) {
+      const image = new Image();
+      image.src = 'data:image/png;base64,' + a.png;
+      await image.decode();
+      images['candidate:'+k] = image;
+    }
+    const samples = [];
+    for (const native of data.frames || [data]) {
+      const {rows,matrices} = await observationLayers({clip:native.clip,time:native.time},snapshot,current);
+      samples.push({native, editor:rows.map(r => ({...r,xy:Array.from(r.xy)})),
+        selected:[matrices[pose._idx[compareBone]],native.bones[compareBone]]});
+    }
+    current();
+    Object.assign(images,img);
+    comparison = {frames:samples,assets:data.assets,source:data.source,images};
+    const picker = $('poseFocus'), previous = picker.value;
+    const names = Object.keys(samples[0].native.positions);
+    picker.replaceChildren(new Option('全身',''), ...names.sort((a,b) => Number(!!data.assets[b])-Number(!!data.assets[a]))
+      .map(k => new Option(D.props[k]?.label || D.marks[k]?.label || (k.startsWith('swap_')?'换片 · ':'')+k.split('_').pop(),k)));
+    picker.value = '';
+    if (samples.length > 1) for (const [i,{native}] of samples.entries()) {
+      showComparison(i);
+      const b = el('button'), thumb = el('canvas');
+      thumb.width = 144; thumb.height = 52;
+      const ctx = thumb.getContext('2d');
+      ctx.drawImage($('poseCompareEditor'),0,0,72,52);
+      ctx.drawImage($('poseCompareNative'),72,0,72,52);
+      b.append(thumb,el('span',native.clip + ' · ' + Number(native.time.toFixed(4)) + ' s'));
+      b.onclick = () => showComparison(i);
+      $('poseSamples').append(b);
+    }
+    if (names.includes(previous)) picker.value = previous;
+    showComparison(0);
+  } catch(e) {
+    if (dialog.open) resetPoseComparison('无法对比：' + e.message);
+  } finally { poseComparePending(false); drawSoon(); }
+}
+$('poseFocus').onchange = () => showComparison(shownPose);
+$('poseRemember').onclick = () => {
+  const clip = $('poseCompareClip').value, time = $('poseCompareTime').valueAsNumber;
+  if (!Number.isFinite(time) || time < 0 || time > (clips[clip]?.duration ?? I.clips[clip]))
+    return set('poseCompareStatus','请输入动作内的有效时刻');
+  if (bookmarks.some(f => f.clip === clip && f.time === time)) return;
+  if (bookmarks.length >= 12) return set('poseCompareStatus','每批最多 12 个姿势，可点击已收藏的姿势移除');
+  storeBookmark({clip,time},'add');
+};
+$('poseBatch').onclick = () => runPoseComparison(true);
+$('poseCompareSample').onclick = () => runPoseComparison();
+$('poseCompareClose').onclick = () => $('poseCompareDialog').close();
+$('poseCompareDialog').onclose = () => resetPoseComparison('');
+$('poseCompareClip').onchange = () => {
+  $('poseCompareTime').value = 0;
+  resetPoseComparison('已切换动作，点击「采样并对比」。');
+};
+$('poseCompareTime').oninput = () => resetPoseComparison('时间已改变，点击「采样并对比」。');
+
 async function persist(act) {
   if (opBusy || !D) return;
   stop();
@@ -3627,11 +4307,18 @@ async function persist(act) {
     const result = await api(act, snapshot);
     if (act === 'save') {
       saved = snapshot;
-      set('status', '已保存。下次打开同一工程会恢复。');
+      I.savedAt = Date.now() / 1000;
+      set('status', I.work ? '已保存作品「' + I.work.name + '」。' : '草稿已保存。可通过「作品…」另存为可移动的作品目录。');
     } else {
-      set('status', '候选包已通过离线回读校验');
+      const v=result.verification, diff=result.semanticDiff;
+      set('status', version===draftRevision?'候选包已通过离线回读校验':'导出的是之前的草稿，当前修改需重新预检');
       set('resultTitle', '候选包已导出');
-      set('resultText', result.output + '\n\n原始工程和模拟器未被修改。校验记录在输出文件夹内。');
+      set('resultText', [result.output,'',version===draftRevision?'当前导出快照':'注意：导出期间草稿已改变，下列结果仅适用于之前的快照。',
+        '草稿 '+result.evidence.draftSHA256.slice(0,16),
+        '编辑器预览 · 仅供参考', '草稿预检 · '+v.draftValidation,'序列化与离线回读 · '+v.offlineReadback,
+        `原生姿势 · ${v.nativePoseSamples?v.sampleSource+'已采样 '+v.nativePoseSamples+' 帧，含问题 '+v.samplesWithIssues+' 帧':'未采样'}`,
+        '游戏运行 · 未验证','',`${diff.bundles} 个包 · ${diff.objects} 个对象变化`,diff.text+' / '+diff.json,
+        '原始工程和模拟器未被修改。'].join('\n'));
       $('result').showModal();
     }
   } catch (e) {
@@ -3644,8 +4331,120 @@ async function persist(act) {
 $('undo').onclick = () => undoRedo(true).catch(error);
 $('redo').onclick = () => undoRedo(false).catch(error);
 $('save').onclick = () => persist('save');
+const workDialog = $('workDialog');
+let leavingSavedCopy=false;
+window.addEventListener('pageshow',()=>{leavingSavedCopy=false;});
+const workAction = action => async () => {
+  if (opBusy || !D) return;
+  opBusy = true;
+  workDialog.querySelectorAll('button,input,select').forEach(control => control.disabled = true);
+  workDialog.oncancel = event => event.preventDefault();
+  try { await action(); }
+  catch (e) { set('workStatus', e.message); }
+  finally {
+    opBusy = false;
+    workDialog.oncancel = null;
+    workDialog.querySelectorAll('button,input,select').forEach(control => control.disabled = false);
+    $('checkpointRestore').disabled = !$('checkpoints').value;
+    for (const id of ['workCompareClip','workRestoreClip']) $(id).disabled=!$('checkpoints').value || !$('workClip').value;
+    badges();
+  }
+};
+function showCheckpoints({items}) {
+  $('checkpoints').replaceChildren(...items.map(item => new Option(item.name, item.id)));
+}
+$('workMenu').onclick = workAction(async () => {
+  stop();
+  endViewInput(null, true);
+  cancelCurveInput();
+  set('workLocation', (I.work?.path || I.output) + (I.savedAt ? ' · 上次保存 ' + new Date(I.savedAt * 1000).toLocaleString() : ''));
+  $('workName').value = I.work ? I.work.name + '-副本' : '角色-' + I.id;
+  $('workClip').replaceChildren(...Object.keys(I.clips).map(k=>new Option(k,k)));
+  $('workClip').value=clipName;
+  $('workPair').hidden=true;
+  set('workStatus', '');
+  workDialog.showModal();
+  showCheckpoints(await api('project-checkpoint', {}));
+});
+$('workBrowse').onclick = workAction(async () => {
+  const result = await api('project-choose', {kind:'parent'});
+  if (result.path) $('workParent').value = result.path;
+});
+$('workSaveAs').onclick = workAction(async () => {
+  const snapshot = D;
+  set('workStatus', '正在复制角色、宝具、素材和当前草稿…');
+  const result = await api('project-save-as', {parent:$('workParent').value, name:$('workName').value.trim(), draft:snapshot});
+  set('workStatus', '作品已保存到 ' + result.path + '，正在打开…');
+  try {
+    const opened = await api('project-open', {model:result.path});
+    const url = new URL(opened.url);
+    if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') throw Error('无效的本地编辑器地址');
+    leavingSavedCopy = D === snapshot;
+    location.assign(url.href + '#' + mode);
+  } catch (e) {
+    set('workStatus', '作品已保存到 ' + result.path + '。重开时遇到问题：' + e.message);
+  }
+});
+$('checkpointCreate').onclick = workAction(async () => {
+  showCheckpoints(await api('project-checkpoint', {name:$('checkpointName').value, draft:D}));
+  $('checkpointName').value = '';
+  set('workStatus', '检查点已建立。');
+});
+$('checkpointRestore').onclick = workAction(async () => {
+  const {draft} = await api('project-checkpoint', {id:$('checkpoints').value});
+  const old = D;
+  commitDraft(draft);
+  keySelection = null;
+  await Promise.all(Object.keys(I.textures).filter(k => old.textures[k] !== draft.textures[k]).map(k => imageFor(k, true)));
+  list(id);
+  if (id) await select(id, false);
+  drawSoon();
+  workDialog.close();
+  set('status', '检查点已恢复到编辑器，可撤销。按 Ctrl+S 保存此版本。');
+});
+$('workClose').onclick = () => workDialog.close();
+$('workOpen').onclick = () => location.assign('workbench');
+async function checkpointClip() {
+  const name=$('workClip').value;
+  const {draft}=await api('project-checkpoint',{id:$('checkpoints').value});
+  const keys={...D.keys};
+  if (draft.keys[name]) keys[name]=draft.keys[name]; else delete keys[name];
+  if (!D.swaps && !draft.swaps) return {...D,keys};
+  const swaps=Object.fromEntries(Object.entries(D.swaps || {}).filter(([,v])=>v.clip!==name));
+  for (const [part,entry] of Object.entries(draft.swaps || {})) if(entry.clip===name){
+    if(swaps[part]) throw Error('这张原片已用于 '+swaps[part].clip+' 的换片，采用前请处理冲突。');
+    swaps[part]=entry;
+  }
+  return {...D,keys,swaps};
+}
+for (const id of ['workClip','checkpoints']) $(id).onchange=()=>{ $('workPair').hidden=true; };
+$('workCompareClip').onclick=workAction(async()=>{
+  const name=$('workClip').value, at=name===clipName?t:0, next=await checkpointClip(), original=D;
+  const before=await observationLayers({clip:name,time:at},D,()=>{});
+  let after;
+  try { D=next; lastTracks=null; after=copyFrameRows(costume(bonesAt(pose,patchedTracks(name),at),name,at)); }
+  finally { D=original; lastTracks=null; costume(before.matrices,name,at); }
+  const camera=observationCamera([...before.rows,...after],400,320);
+  fittingLayer($('workBefore'),before.rows,camera); fittingLayer($('workAfter'),after,camera);
+  $('workPair').hidden=false;
+  set('workStatus',name+' · '+at.toFixed(3)+' 秒 · 当前造型');
+});
+$('workRestoreClip').onclick=workAction(async()=>{
+  const next=await checkpointClip(); await api('validate',next); commitDraft(next);
+  workDialog.close(); set('status','已采用检查点中 '+$('workClip').value+' 的动作键，可一步撤销。');
+});
 $('preflight').onclick = () => persist('preflight');
-$('observe').onclick = openAgent;
+$('observe').onclick = () => openAgent();
+$('editSpace').onclick = () => leaveAgent();
+$('nativeReview').onclick=()=>{stop();openPoseComparison().catch(error);};
+$('compactMode').onchange=e=>openTab(e.target.value).catch(error);
+for(const [button,panel] of [['mobileAssets','assets'],['mobileProps','properties']]){
+  $(button).onclick=()=>{
+    const next=document.body.dataset.mobilePanel===panel?'':panel;document.body.dataset.mobilePanel=next;
+    $('mobileAssets').setAttribute('aria-expanded',String(next==='assets'));
+    $('mobileProps').setAttribute('aria-expanded',String(next==='properties'));drawSoon();
+  };
+}
 $('downloadObservation').onclick = captureObservation;
 $('agentPick').onclick = () => $('agentFile').click();
 $('agentFile').onchange = e => {
@@ -3654,20 +4453,18 @@ $('agentFile').onchange = e => {
   if (file) stageAgentProposal(file);
 };
 $('agentApply').onclick = applyAgentProposal;
-$('agentClose').onclick = () => $('agentDialog').close();
-$('agentDialog').onclose = () => {
-  agentRun++;
-  clearAgentPreview();
+$('agentClose').onclick = () => {
+  ++agentRun;clearAgentPreview();agentMessage('已放弃提案预览。');$('agentPick').focus();
 };
 $('preflightClose').onclick = () => $('preflightDialog').close();
 $('build').onclick = () => persist('build');
 $('closeDialog').onclick = () => $('result').close();
 window.onkeydown = e => {
   if (
-    !D ||
+    !D || agentOpen() ||
     e.repeat ||
     document.querySelector(
-      '#authorDialog[open], #transferDialog[open], #preflightDialog[open], #agentDialog[open]',
+      'dialog[open]',
     )
   )
     return;
@@ -3694,7 +4491,7 @@ window.onkeydown = e => {
   }
 };
 window.onbeforeunload = e => {
-  if (D && D !== saved) {
+  if (D && D !== saved && !leavingSavedCopy) {
     e.preventDefault();
     e.returnValue = '';
   }
@@ -3705,16 +4502,23 @@ new ResizeObserver(() => drawSoon()).observe($('sheetViewport'));
 async function init() {
   [I, D] = await Promise.all([api('info'), api('draft')]);
   saved = D;
-  set('project', '角色 ' + I.id + ' · 本地工程');
-  for (let [m, meta] of Object.entries(modes)) {
-    let b = el('button', meta[0]);
+  showInventory(I);
+  openRenderer = assetReview(I,api,()=>D,next=>{commitDraft(next); if(mode==='parts') list(id);},()=>clipName);
+  set('project', (I.work ? I.work.name + ' · ' : '') + '角色 ' + I.id + (I.work ? '' : ' · 本地工程'));
+  const sets=[['appearance',['parts','tex','mesh']],['motion',['bone']],['scene',['np','shot','cam']]];
+  for(const [key,names] of sets){
+    const group=$('tabs').querySelector('[data-group="'+key+'"]'),compact=el('optgroup');
+    compact.label=group.getAttribute('aria-label');$('compactMode').append(compact);
+    for(const m of names){
+    let b = el('button', modes[m][0]);
     b.dataset.mode = m;
     b.disabled =
       (m === 'shot' && !Object.values(I.sceneCurves).some(c => c.editable && c.keys.length)) ||
       (m === 'np' && !I.duration) ||
       (m === 'cam' && !Object.keys(I.cameras).length);
-    b.onclick = () => changeMode(m).catch(error);
-    $('tabs').append(b);
+    b.onclick = () => openTab(m).catch(error);
+    group.append(b);const opt=new Option(modes[m][0],m);opt.disabled=b.disabled;compact.append(opt);
+    }
   }
   for (let n of Object.keys(I.clips)) $('clips').add(new Option(n, n));
   clipName = I.clips.wait ? 'wait' : Object.keys(I.clips)[0];
@@ -3749,7 +4553,9 @@ async function init() {
       focusSurface(D.marks[k]);
     }
   }
-  set('status', I.migration || '本地编辑 · 非平面原件只读，不写入游戏缓存');
+  set('status', I.migration || '');
+  editorReady=true;badges();
+  if(location.hash==='#agent')openAgent(null,false);
 }
 
 setInterval(() => {
@@ -3807,13 +4613,11 @@ function propImage(k, p) {
     .decode()
     .then(() => {
       if (partImages.get(k) !== p.png) return;
-      if (k.startsWith('mark_') || k.startsWith('recolor:')) {
-        let c = el('canvas');
-        c.width = im.width;
-        c.height = im.height;
-        c.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0);
-        img[k] = c;
-      } else img[k] = im;
+      let c = el('canvas');
+      c.width = im.width;
+      c.height = im.height;
+      c.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0);
+      img[k] = c;
       drawSoon();
     })
     .catch(() => {})
@@ -3835,10 +4639,13 @@ function rigidFrame(p, b, x = p.x, y = p.y) {
   }
   return { xy, uv: p.uv, tr: p.tr, anchor: p.bone };
 }
-function costume(m, activeClip = clipName, local = t) {
-  pose._maskByName ??= Object.fromEntries(
-    pose.parts.filter(p => p.maskGroup).map(p => [p.name, p.maskGroup]),
-  );
+function patchUV(a,w,h) {
+  const pixels=a.uvs.map((v,j)=>v*(j%2?h:w));
+  const min=[Infinity,Infinity], max=[-Infinity,-Infinity];
+  pixels.forEach((v,j)=>{ min[j%2]=Math.min(min[j%2],Math.floor(v)); max[j%2]=Math.max(max[j%2],Math.ceil(v)); });
+  return pixels.map((v,j)=>(v-min[j%2])/Math.max(1,max[j%2]-min[j%2]));
+}
+function originalCostume(m) {
   if (lastVerts !== D.vertices) {
     lastVerts = D.vertices;
     meshPreviewDelta = {};
@@ -3851,19 +4658,52 @@ function costume(m, activeClip = clipName, local = t) {
   }
   let ed = skinDeltas(meshPreviewDelta);
   let raw = skinned(pose, m, ed);
-  partFrame = raw.map((p, i) => {
+  return raw.map((p, i) => {
     let a = pose.parts[i],
       skin = D.skins[a.name];
     if (skin) {
       propImage('skin:' + a.name, skin);
       p = { ...p, tex: 'skin:' + a.name, uv: a.newUV };
+    } else if (D.renderers?.[a.renderer]?.parts?.[a.name] || D.renderers?.[a.renderer]?.slots?.[a.slot]) {
+      const edit=D.renderers[a.renderer], patch=edit.parts?.[a.name];
+      const tex=patch?'patch:'+a.name:`slot:${a.renderer}:${a.slot}`;
+      if(patch) {
+        const {w,h}=I.textures[a.tex];
+        a._patchUV ??= patchUV(a,w,h);
+      }
+      propImage(tex,{png:patch || edit.slots[a.slot]});
+      if(img[tex]) p={...p,tex,uv:patch?a._patchUV:p.uv};
     } else if (D.recolors?.[a.recolorSlot]) {
       const tex = 'recolor:' + a.recolorSlot;
       propImage(tex, D.recolors[a.recolorSlot]);
       p = { ...p, tex: img[tex] ? tex : p.tex };
     }
-    return { ...p, name: a.name, anchor: a.anchor };
+    return { ...p, name: a.name, renderer:a.renderer, anchor: a.anchor, previewDepth: a.previewDepth };
   });
+}
+function costume(m, activeClip = clipName, local = t) {
+  pose._maskByName ??= Object.fromEntries(
+    pose.parts.filter(p => p.maskGroup).map(p => [p.name, p.maskGroup]),
+  );
+  partFrame = originalCostume(m);
+  if (D.swaps && Object.keys(D.swaps).length) {
+    const sources=new Map(partFrame.map(row=>[row.name,row]));
+    partFrame=partFrame.flatMap(row=>{
+      const swap=D.swaps[row.name];
+      if (!swap) return [row];
+      const target=pose.parts.find(p=>p.name===swap.donor), geom=swap.custom;
+      const part=geom ? {...target,vertices:geom.vertices,uvs:geom.uv,triangles:geom.tr,_xy:null} : {...target,_xy:null};
+      const matrices=m.slice();
+      for (const [from,to] of Object.entries(swap.remap)) matrices[from]=m[to];
+      const [alternate]=skinned({...pose,parts:[part]},matrices,geom ? {} : meshPreviewDelta);
+      const key='swap_'+row.name;
+      if (geom) propImage(key,geom);
+      const frame=Math.floor(local*(clips[activeClip]?.sampleRate || 30)+1e-6);
+      const on=activeClip===swap.clip && frame>=swap.frames[0] && frame<=swap.frames[1];
+      return [{...row,opacity:on?0:1},{...alternate,tex:geom?key:sources.get(swap.donor).tex,
+        name:key,anchor:row.anchor,previewDepth:row.previewDepth,opacity:on?1:0}];
+    });
+  }
   if (D.marks && Object.keys(D.marks).length) {
     let layers = new Map();
     for (const [k, v] of Object.entries(D.marks)) {
@@ -3882,9 +4722,13 @@ function costume(m, activeClip = clipName, local = t) {
       );
       layers.set(after, arr);
     }
-    partFrame = partFrame.flatMap(p => [p, ...(layers.get(p.name) || [])]);
+    partFrame = partFrame.flatMap(p => [
+      p,
+      ...(layers.get(p.name) || []).map(mark => ({ ...mark, previewDepth: p.previewDepth })),
+    ]);
   }
-  let visible = partFrame.filter(p => !D.hidden[p.name] && !D.masked?.[pose._maskByName?.[p.name]]);
+  let visible = partFrame.filter(p => D.renderers?.[p.renderer]?.enabled!==false && !D.hidden[p.name] && !D.masked?.[pose._maskByName?.[p.name]]);
+  let hasDepthAttachments = false;
   for (let [k, p] of Object.entries(D.props)) {
     const moving = gesture?.op === 'prop' && k === id;
     propImage(k, p);
@@ -3897,9 +4741,19 @@ function costume(m, activeClip = clipName, local = t) {
       ),
       tex: k,
       name: k,
+      previewDepth: p.previewDepth,
     };
+    if (Number.isFinite(p.previewDepth)) hasDepthAttachments = true;
     partFrame.push(r);
     visible.push(r);
+  }
+  if (hasDepthAttachments) {
+    // Legacy accessories stay in their original front overlay. Opt-in
+    // costume layers can go between original meshes in the 2D preview.
+    const depth = row => Number.isFinite(row.previewDepth) ? row.previewDepth : -Infinity;
+    const byDepth = (a, b) => depth(b) - depth(a);
+    partFrame.sort(byDepth);
+    visible.sort(byDepth);
   }
   return visible;
 }
@@ -3937,6 +4791,7 @@ function paintSelection(parts, k) {
   }
   if (D.marks?.[k]) return;
   let p = partFrame.find(p => p.name === k);
+  if (D.renderers?.[p?.renderer]?.enabled===false) return;
   outline(p, '#ffd483bb', '#ffcd612b');
   if (D.props[k]) {
     let a = D.props[k],
@@ -3958,16 +4813,17 @@ function highlightBranch(parts, bn) {
   if (names.size > 100) return;
   for (let p of parts) if (names.has(p.anchor)) outline(p, null, '#ffc45530');
 }
-function partPick(x, y) {
-  if (propHandle && Math.hypot(x - propHandle[0], y - propHandle[1]) < 14 && D.props[id]) {
+function partPick(x, y, cycle=false) {
+  if (!cycle && propHandle && Math.hypot(x - propHandle[0], y - propHandle[1]) < 14 && D.props[id]) {
     let m = mat[pose._idx[D.props[id].bone]],
       [ax, ay] = unbone(m, ...unmap(x, y));
     gesture = { op: 'prop', m, ax, ay, dx: 0, dy: 0 };
     return;
   }
   let [u, v] = unmap(x, y);
+  const hits=[];
   for (let p of [...partFrame].reverse()) {
-    if (D.hidden[p.name] || D.masked?.[pose._maskByName?.[p.name]] || p.opacity === 0) continue;
+    if (D.renderers?.[p.renderer]?.enabled===false || D.hidden[p.name] || D.masked?.[pose._maskByName?.[p.name]] || p.opacity === 0) continue;
     let xy = p.xy,
       tr = p.tr;
     for (let j = 0; j < tr.length; j += 3) {
@@ -3995,19 +4851,23 @@ function partPick(x, y) {
         )
           continue;
       }
-      areaReset();
-      list(p.name);
-      anchor = '';
-      inspect();
-      drawSoon();
-      return;
+      hits.push(p.name.startsWith('swap_') ? p.name.slice(5) : p.name);
+      break;
     }
+    if (hits.length && !cycle) break;
+  }
+  if (hits.length) {
+    const n=cycle ? (hits.indexOf(id)+1)%hits.length : 0;
+    rememberPart(hits[n]); areaReset(); list(hits[n]); anchor=''; inspect(); drawSoon();
+    if (cycle) set('status','此处重叠 '+hits.length+' 片 · '+(n+1)+' / '+hits.length+' · '+($('assets').selectedOptions[0]?.text || id));
   }
 }
 function areaReset() {
   area = '';
   $('group').value = '';
   $('filter').value = '';
+  $('partFamily').value=''; $('partExpanded').checked=false;
+  for (const key of ['partScope','partSaved', ...Object.keys(sourceFilters)]) $(key).value='';
 }
 // Keep the UV art private; scale displacements are applied in bind space before skinning.
 const surfaceCache = new WeakMap();
@@ -4015,6 +4875,10 @@ function surfacePulse(v, active, local) {
   const duration = I.clips[active],
     reference = I.clips[v.clip];
   if (!(duration > 0 && reference > 0) || (active !== v.clip && v.scope !== 'all')) return 0;
+  if (v.visibleFrames) {
+    const [first, last] = v.visibleFrames, frame = local * I.clipRates[active];
+    return v.amplitude * clamp(Math.min(frame - first + 1, last + 1 - frame), 0, 1);
+  }
   let cycles = v.cycles;
   if (active !== v.clip) {
     cycles *= duration / reference;
@@ -4074,13 +4938,14 @@ function surfaceTools(v) {
       ' · ' +
       {
         static: '常显，沿用原片变形，不增加动画轨。',
-        opacity: '透明度呼吸，不改变形状。',
+        opacity: v.visibleFrames ? '按动作帧显示，沿用底片蒙皮。' : '透明度呼吸，不改变形状。',
         scale: '以定位点为中心独立缩放。',
       }[v.effect || 'scale'],
   );
   btn('放大印记', () => focusSurface(v));
   if (I.partAuthoring) btn('调整表面部件…', () => startAuthor(k));
   if (v.effect !== 'static') {
+    const start = $('tools').children.length;
     field(
       alpha ? '峰值不透明度 / %' : '呼吸幅度 / %',
       fr(100 * v.amplitude),
@@ -4091,41 +4956,57 @@ function surfaceTools(v) {
       },
       { step: 0.5 },
     );
-    if (I.surfaceScope)
-      field('呼吸作用范围', v.scope || 'single', x => commit(['marks', k, 'scope'], x), {
-        choices: [
-          ['single', '仅 ' + v.clip],
-          ['all', '全部角色动作'],
-        ],
-      });
-    field(
-      '每段 ' + v.clip + ' 呼吸次数',
-      v.cycles,
-      x => {
-        if (!Number.isInteger(x) || x < 1 || x > 8) throw Error('次数必须是 1–8 的整数');
-        commit(['marks', k, 'cycles'], x);
-      },
-      { step: 1 },
-    );
-    if (alpha)
-      field('短动作呼吸', v.timing || 'tempo', x => commit(['marks', k, 'timing'], x), {
-        choices: [
-          ['tempo', '保持原节奏'],
-          ['fit', '适配动作时长'],
-        ],
-      });
-    if (alpha && v.timing === 'fit')
-      memo('短动作也会安排一个呼吸；只有两帧的非循环动作只做淡入。');
-    else memo(
-      '当前设定：每 ' +
-        (I.clips[v.clip] / v.cycles).toFixed(2) +
-        (v.scope === 'all'
-          ? ' 秒一次（参照 ' + v.clip + '）。短动作只播放一段；循环动作首尾衔接。'
-          : alpha
-            ? ' 秒一次。首尾和其他动作均显示原色。'
-            : ' 秒一次。其他动作跟随躯干，不叠加呼吸。'),
-    );
+    if (v.visibleFrames) {
+      const lastFrame = Math.round(I.clips[v.clip] * I.clipRates[v.clip]);
+      memo('显示帧段 · ' + v.clip);
+      for (const [index, label] of ['开始显示 / 帧', '最后显示 / 帧'].entries()) {
+        field(label, v.visibleFrames[index], value => {
+          const frames = v.visibleFrames.slice();
+          frames[index] = value;
+          if (!Number.isInteger(value) || value < 0 || value > lastFrame || frames[0] > frames[1])
+            throw Error('请输入动作范围内按时间排列的整帧');
+          commit(['marks', k, 'visibleFrames'], frames);
+        }, { step: 1 });
+      }
+    } else {
+      if (I.surfaceScope)
+        field('呼吸作用范围', v.scope || 'single', x => commit(['marks', k, 'scope'], x), {
+          choices: [
+            ['single', '仅 ' + v.clip],
+            ['all', '全部角色动作'],
+          ],
+        });
+      field(
+        '每段 ' + v.clip + ' 呼吸次数',
+        v.cycles,
+        x => {
+          if (!Number.isInteger(x) || x < 1 || x > 8) throw Error('次数必须是 1–8 的整数');
+          commit(['marks', k, 'cycles'], x);
+        },
+        { step: 1 },
+      );
+      if (alpha)
+        field('短动作呼吸', v.timing || 'tempo', x => commit(['marks', k, 'timing'], x), {
+          choices: [
+            ['tempo', '保持原节奏'],
+            ['fit', '适配动作时长'],
+          ],
+        });
+      if (alpha && v.timing === 'fit')
+        memo('短动作也会安排一个呼吸；只有两帧的非循环动作只做淡入。');
+      else memo(
+        '当前设定：每 ' +
+          (I.clips[v.clip] / v.cycles).toFixed(2) +
+          (v.scope === 'all'
+            ? ' 秒一次（参照 ' + v.clip + '）。短动作只播放一段；循环动作首尾衔接。'
+            : alpha
+              ? ' 秒一次。首尾和其他动作均显示原色。'
+              : ' 秒一次。其他动作跟随躯干，不叠加呼吸。'),
+      );
+    }
+    partSection(start, v.visibleFrames ? '按帧显示' : '呼吸与显示');
   }
+  const artStart = $('tools').children.length;
   btn('导出印记 PNG', () => {
     if (img[k]) downloadPNG(img[k], k + '.png');
   });
@@ -4167,18 +5048,28 @@ function surfaceTools(v) {
     };
     f.click();
   });
+  partSection(artStart, '印记 PNG', false);
   btn('移除独立印记', () => {
     let marks = { ...D.marks };
     delete marks[k];
-    commit(['marks'], marks);
+    const families={...D.families}; delete families[k];
+    commitDraft({...D,marks,...(D.families?{families}:{})});
     list(v.source);
     inspect();
     drawSoon();
   });
 }
 function partTools() {
+  if (inspectedPart !== id) partInfluence = '';
+  inspectedPart = id;
   let p = pose.parts.find(v => v.name === id),
     a = D.props[id];
+  if (id) field('所属衣件',familyOf(id),v=>{
+    const families={...D.families}, name=v.trim();
+    if (name.length>96) throw Error('衣件名称最多 96 字');
+    if (name) families[id]=name; else delete families[id];
+    commit(['families'],families); list(id); inspect();
+  },{type:'text'});
   if (D.marks?.[id]) return surfaceTools(D.marks[id]);
   if (!p && !a) return;
   btn('放大选中部件', () => {
@@ -4200,6 +5091,16 @@ function partTools() {
   });
   if (D.recolors?.[p?.recolorSlot]?.parts.includes(p.name))
     memo('此片使用专属颜色图集，未改原图集、顶点、UV 或蒙皮。');
+  if (p) {
+    const renderer = I.capabilities.renderers.find(r => r.id === p.renderer);
+    memo(`渲染器 ${p.renderer} · 材质 ${p.material} · ${I.textures[p.tex]?.name || p.tex}`);
+    btn('局部换图与渲染器…',()=>openRenderer(p));
+    if (D.renderers?.[p.renderer]?.enabled===false) memo('当前渲染器已隐藏。');
+    if (D.renderers?.[p.renderer]?.parts?.[p.name]) memo('当前分片已使用私有子网格换图。');
+    if (renderer?.slots > 1) memo(`该渲染器有 ${renderer.slots} 个材质槽，不能自由重排或拆分。`);
+    if (p.repeatUV || p.adjustedUV) memo([p.repeatUV && '重复 UV（平铺偏移）',
+      p.adjustedUV && '预览 UV 已校正或越界，不支持继承换图'].filter(Boolean).join(' · '));
+  }
   if (p?.lock) {
     if (p.maskGroup) {
       let group = p.maskGroup,
@@ -4218,7 +5119,7 @@ function partTools() {
           ' 的所有预览分片及全部角色动作，不改共享图集。',
       );
     }
-    memo('只读 · ' + p.lock + '。保留原形、绑定和动画；不提供移除、替换或网格写入。');
+    memo('只读 · ' + p.lock + '。原形、绑定和动画受保护。可在「局部换图与渲染器」检查能否单独换贴图。');
     return;
   }
   if (p && !D.hidden[id]) skinTools(p);
@@ -4255,6 +5156,7 @@ function partTools() {
     );
   } else {
     if (I.partAuthoring) btn('调整附件网格与挂点…', () => startAuthor(id));
+    const transformStart = $('tools').children.length;
     field('附件名称', a.label, v => commit(['props', id, 'label'], v.slice(0, 96) || a.label), {
       type: 'text',
     });
@@ -4264,24 +5166,27 @@ function partTools() {
       angle: '局部旋转 / 度',
       scale: '缩放',
       depth: '深度 / Unity 单位',
+      ...(Number.isFinite(a.previewDepth) ? { previewDepth: '预览深度 / Unity 单位' } : {}),
     }))
       field(label, a[k], v => {
-        if ((k === 'scale' && (v <= 0 || v > 100)) || (k === 'depth' && Math.abs(v) > 10))
+        if ((k === 'scale' && (v <= 0 || v > 100)) ||
+            ((k === 'depth' || k === 'previewDepth') && Math.abs(v) > 10))
           throw Error('超出附件允许范围');
         commit(['props', id, k], v);
       });
+    partSection(transformStart, '附件与变换');
     btn('删除新增附件', () => {
       let obj = { ...D.props };
       delete obj[id];
+      const families={...D.families}; delete families[id];
       id = '';
-      commit(['props'], obj);
+      commitDraft({...D,props:obj,...(D.families?{families}:{})});
       list();
       inspect();
       drawSoon();
     });
   }
-  btn('新增 PNG / 模型部件…', () => (I.partAuthoring ? startAuthor() : choosePart(false)));
-  memo('PNG 生成新网格；其他角色的 .fgopart 保留三角面和 UV，固定到一个目标骨，不转移多骨蒙皮。');
+  if (!I.partAuthoring) btn('新增 PNG / 模型部件…', () => choosePart(false));
 }
 let authorPick = null;
 // One scratch context per editor (not one per dialog). Copy each pass immediately,
@@ -4308,11 +5213,10 @@ function fittingLayer(canvas, rows, cam, images = img) {
     ctx.drawImage(fittingScratch, 0, 0);
   } else drawSoftware(rows, ctx, (x, y) => [cam.x + cam.s * x, cam.y - cam.s * y], images);
 }
-// Off-screen actor evidence uses the same skinning, draft textures and materials as the stage.
-async function observationLayers(view, state, current) {
-  const name = view.clip;
+// The stage and off-screen actor sampling share inputs; they do not change the timeline.
+async function loadActorSample(name, state, current) {
   const [p, clip] = await Promise.all([
-    pose || api('pose'),
+    pose || actorRig(),
     clips[name] || api('clip?id=' + encodeURIComponent(name)),
     ...Object.keys(I.textures)
       .filter(k => k[0] === 'm')
@@ -4320,13 +5224,18 @@ async function observationLayers(view, state, current) {
     ...Object.keys(state.vertices)
       .filter(k => !mesh[k])
       .map(async k => {
-        mesh[k] = await api('mesh?id=' + encodeURIComponent(k));
+        mesh[k] = await loadMesh(k);
         lastVerts = null;
       }),
   ]);
   current();
   pose = p;
   clips[name] = clip;
+  return clip;
+}
+// Off-screen actor evidence uses the same skinning, draft textures and materials as the stage.
+async function observationLayers(view, state, current) {
+  const name = view.clip, clip = await loadActorSample(name, state, current);
   view.time = clamp(view.time, 0, clip.duration);
   const matrices = bonesAt(pose, patchedTracks(name), view.time);
   costume(matrices, name, view.time);
@@ -4334,6 +5243,7 @@ async function observationLayers(view, state, current) {
   current();
   return { rows: costume(matrices, name, view.time), allRows: partFrame, matrices };
 }
+function copyFrameRows(rows) { return rows.map(r=>({...r,xy:r.xy.slice()})); }
 function observationCamera(rows, width, height) {
   let left = Infinity,
     right = -Infinity,
@@ -4362,15 +5272,130 @@ function saveBlob(data, filename) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 }
+async function sampleParts(clip, time, draft, check) {
+  const frame = await observationLayers({clip,time},draft,check), originals = reportParts();
+  const parts = frame.rows.filter(r=>!r.name.startsWith('swap_')).map(r => {
+    const p = originals.get(r.name), entry = draft.props[r.name] || draft.marks[r.name];
+    const frameState = frameGeometry(r,draft.props[r.name] && frame.matrices[pose._idx[entry.bone]]).state;
+    const family=familyOf(r.name);
+    if (p && !draft.skins[r.name] && !draft.renderers?.[p.renderer]?.parts?.[r.name]) return {...p,frameState,family};
+    const art = img[r.tex];
+    return {...p,newUV:r.uv,name:r.name,anchor:r.anchor,label:entry?.label,frameState,family,crop:[0,0,art.width,art.height]};
+  });
+  return {rows:frame.rows.map(r => ({...r,xy:Array.from(r.xy)})),parts,
+    matrices:Object.fromEntries(pose.bones.map((b,i) => [b.name,frame.matrices[i]])),
+    rate:clips[clip].sampleRate,duration:clips[clip].duration};
+}
+const repair = repairDialog({
+  api, saveBlob, render:fittingLayer, fit:observationCamera, sample:sampleParts,
+  state:() => D, project:() => I.project,
+  trialRender:(cv,rows,cam,art) => fittingLayer(cv,rows,cam,{...img,'repair:trial':art}),
+  geometry(row, base) {
+    const entry = D.props[row.name] || D.marks[row.name] || D.skins[row.name] || {};
+    const {png, label, ...settings} = entry;
+    const source = entry.source ? reportParts().get(entry.source) : base;
+    const edits = D.vertices[source.mesh] || {};
+    return {settings, uv:base.newUV || row.uv, tr:row.tr, bind:source.vertices, ids:source.ids,
+      deltas:source.ids?.filter(i => Object.hasOwn(edits,i)).map(i => [i,edits[i]])};
+  },
+  apply(name, proposal) {
+    commit([proposal.section, name], proposal.value);
+    inspect();
+    drawSoon();
+  },
+});
+$('repairOpen').onclick = () => {
+  if (opBusy || !clipName || !D) return;
+  stop();
+  repair.open(clipName, t, mode === 'parts' ? id : '').catch(error);
+};
+const attachmentCheck = attachmentFit({
+  api, state:() => D, clips:() => Object.keys(I.clips),
+  sample:sampleParts, render:fittingLayer, fit:observationCamera, redrawStage:drawSoon,
+  async prepareScan(name,draft,check) {
+    const clip = await loadActorSample(name,draft,check), tracks = patchedTracks(name);
+    return {duration:clip.duration,rate:clip.sampleRate,
+      rowsAt:time => costume(bonesAt(pose,tracks,time),name,time)};
+  },
+  async jump(frame) {
+    try {
+      clipName = $('clips').value = frame.clip; lastTracks = null;
+      areaReset();
+      await changeMode('parts', { part: frame.part, time: frame.time });
+    } catch (e) { error(e); }
+  },
+  compare:frame => openPoseComparison(frame).catch(error),
+  guide:(frame,check)=>motionStudio.exportSeams(frame,check),
+});
+$('attachFitOpen').onclick = () => {
+  if (opBusy || !clipName || !D) return;
+  stop();
+  attachmentCheck.open(clipName,t,mode === 'parts' ? id : '').catch(error);
+};
+const motionTrackCache=new WeakMap();
+const motionStudio=motionEditor({
+  api, state:()=>D, commit:commitDraft, undo:()=>undoRedo(true), render:fittingLayer,fit:observationCamera,saveBlob,
+  project:()=>I.project, clips:()=>Object.keys(I.clips), pose:()=>pose, handoff:payload=>openAgent(payload),
+  async prepare(name){await loadActorSample(name,D,()=>{});return clips[name];},
+  async sample(name,time,state,source,temporary,probe){
+    let rows,matrices;
+    const collect=()=>{
+      const previous=D, oldCache=lastTracks, oldTracks=tracks,oldFrame=partFrame;
+      try {
+        D=state;
+        let cached=motionTrackCache.get(state);
+        if(!cached){cached=new Map();motionTrackCache.set(state,cached);}
+        if(!source && !cached.has(name))cached.set(name,patchedTracks(name));
+        let tr=source || cached.get(name);
+        if (temporary && Object.keys(temporary).length) {
+          tr={...tr};
+          for (const [token,pairs] of Object.entries(temporary)) {
+            const [bone,kind,field]=token.split('/');tr[bone]={...tr[bone],
+              [field==='value'?kind:kind+field]:pairs.map(([time,value])=>({time,value}))};
+          }
+        }
+        if(probe?.angle){
+          const bone=tr[probe.bone] || {};
+          const value=sample(bone.rotate,time,'value',0)+probe.angle;
+          tr={...tr,[probe.bone]:{...bone,rotate:[{value}]}};
+        }
+        matrices=bonesAt(pose,tr,time);
+        rows=copyFrameRows(costume(matrices,name,time));
+      } finally {D=previous;lastTracks=oldCache;tracks=oldTracks;partFrame=oldFrame;}
+    };
+    collect();
+    if(loadingArt.size){await Promise.all(loadingArt.values());collect();}
+    return {rows,bones:Object.fromEntries(pose.bones.map((b,i)=>[b.name,matrices[i]]))};
+  },
+  async native(frames){
+    await openPoseComparison({...frames[0],frames});
+  }
+});
+$('motionOpen').onclick=async()=>{
+  if(opBusy || !clipName || !D)return;
+  stop();
+  try {await motionStudio.open(clipName,t,mode==='parts'?id:'',mode==='bone'?activeBone():'');}
+  catch(e){error(e);}
+};
+let editorReady=false,editorScroll=0;
 let agentBasis,
   agentDraft,
   agentRun = 0;
-const agentOpen = () => $('agentDialog').open;
+const agentOpen = () => document.body.dataset.workspace==='agent';
+const editorSelection=()=>({clip:clipName,time:['parts','bone','cam'].includes(mode)?t:0,
+  ...(mode==='parts' && id?{part:id}:{}),...(mode==='bone' && activeBone()?{bone:activeBone()}:{})});
+const desk=observationDesk({api,project:()=>I.project,state:()=>D,pose:()=>pose,clips:()=>Object.keys(I.clips),boneLabel,
+  context:editorSelection,open:agentOpen,update:agentButtons,prepare:loadActorSample,sample:observationLayers,
+  fit:observationCamera,render:fittingLayer});
+
 const agentMessage = msg => set('agentStatus', msg);
 const agentCurrent = basis => basis?.version === draftRevision && basis.draft === D;
 function agentButtons() {
-  $('downloadObservation').disabled = opBusy;
-  $('agentPick').disabled = opBusy || !agentCurrent(agentBasis);
+  $('downloadObservation').disabled=opBusy || !desk.ready || !!agentDraft;
+  $('agentSourceFields').disabled=opBusy || desk.pinned || !!agentDraft;
+  $('agentSync').disabled=opBusy || !!agentDraft;
+  $('agentClose').disabled=opBusy;
+  $('agentPick').disabled = opBusy;
   $('agentApply').disabled = opBusy || !agentDraft || !agentCurrent(agentDraft.basis);
 }
 function agentBusy(busy) {
@@ -4380,24 +5405,50 @@ function agentBusy(busy) {
 }
 function clearAgentPreview() {
   agentDraft = null;
-  $('agentReview').hidden = true;
+  $('agentReview').hidden = true;$('agentObservation').hidden=false;
   $('agentChanges').replaceChildren();
   agentButtons();
 }
-function openAgent() {
-  if (!D || !clipName || opBusy || agentOpen()) return;
-  stop();
-  endViewInput(null, true);
-  cancelCurveInput();
-  if (!agentCurrent(agentBasis)) agentBasis = null;
-  clearAgentPreview();
-  agentMessage(
-    agentBasis
-      ? '可以导入针对这份快照的 JSON 提案。'
-      : '生成快照后，请保留这个编辑页面不刷新、不修改草稿。',
-  );
-  $('agentDialog').showModal();
+function displayWorkspace(agent){
+  document.body.dataset.workspace=agent?'agent':'edit';
+  $('agentWorkspace').hidden=!agent;$('editorMain').hidden=$('editorBar').hidden=agent;
+  $('curveBox').hidden=agent || mode!=='bone';$('mobilePanels').hidden=agent || mode==='bone';
+  const active=agent?'observe':'editSpace',other=agent?'editSpace':'observe';
+  $(active).setAttribute('aria-current','page');$(other).removeAttribute('aria-current');
 }
+function openAgent(payload=null,route=true){
+  if(!editorReady || !clipName || opBusy || agentOpen())return;
+  editorScroll=window.scrollY;
+  spaceHeld=false;
+  stop();endViewInput(null,true);endFilmInput(null,true);cancelCurveInput();
+  if(!agentCurrent(agentBasis))agentBasis=null;
+  const outdated = agentDraft && !agentCurrent(agentDraft.basis);
+  if (outdated || (agentDraft && payload)) clearAgentPreview();
+  displayWorkspace(true);
+  if(route && location.hash!=='#agent')history.pushState(null,'','#agent');
+  if(!agentDraft)agentMessage(outdated ? '模型编辑中的草稿已变化。重新导入提案可核对当前草稿。' : '');
+  desk.enter(payload);agentButtons();
+  window.scrollTo(0,0);$('agentTitle').focus({preventScroll:true});
+}
+function leaveAgent(route=true){
+  if(!agentOpen() || opBusy)return;
+  desk.leave();displayWorkspace(false);
+  if(route && location.hash!=='#'+mode)history.pushState(null,'','#'+mode);
+  drawSoon();window.scrollTo(0,editorScroll);$('editSpace').focus({preventScroll:true});
+  motionStudio.resume();
+}
+window.addEventListener('hashchange',()=>{
+  if(!editorReady)return;
+  const requested=location.hash.slice(1);
+  if(opBusy || document.querySelector('dialog[open]')){
+    history.replaceState(null,'','#'+(agentOpen()?'agent':mode));return;
+  }
+  if(requested==='agent')openAgent(null,false);
+  else{
+    if(agentOpen())leaveAgent(false);
+    if(requested!==mode && modes[requested] && $('tabs').querySelector('[data-mode="'+requested+'"]:enabled'))openTab(requested).catch(error);
+  }
+});
 function agentGuard(basis, run) {
   if (!agentOpen() || run !== agentRun) throw Error('审阅已关闭');
   if (!agentCurrent(basis) || (basis.id && basis !== agentBasis))
@@ -4408,30 +5459,22 @@ async function captureObservation() {
   clearAgentPreview();
   const state = D,
     version = draftRevision;
-  const view = { clip: clipName, time: ['parts', 'bone', 'cam'].includes(mode) ? t : 0 };
-  const candidate = { draft: state, version, view },
-    run = ++agentRun;
-  const current = () => agentGuard(candidate, run);
-  agentBusy(true);
-  agentMessage('正在生成本地只读观察快照…');
-  try {
-    const canvas = el('canvas');
-    canvas.width = 600;
-    canvas.height = 600;
-    const { rows } = await observationLayers(view, state, current);
-    fittingLayer(canvas, rows, observationCamera(rows, canvas.width, canvas.height));
-    const response = await fetch('observe', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ draft: state, view, frame: canvas.toDataURL().split(',')[1] }),
-    });
+  const run=++agentRun,candidate={draft:state,version};
+  const current=()=>agentGuard(candidate,run);
+  agentBusy(true);agentMessage('正在生成观察包…');
+  try{
+    const payload=await desk.packet();current();candidate.view=payload.view;
+    const response=await fetch('observe',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({draft:state,...payload})});
     if (!response.ok) throw Error((await response.json()).error || response.status);
     const zip = await response.blob();
     current();
     const id = response.headers.get('X-Model-Observation');
     if (!id) throw Error('快照缺少版本标识');
     agentBasis = { ...candidate, id };
-    saveBlob(zip, 'model-' + I.id + '-observation.zip');
+    const view=candidate.view;
+    const suffix=payload.vertexProbe?'-v'+payload.vertexProbe.vertex:'';
+    saveBlob(zip,'model-'+I.id+'-'+view.clip+suffix+'-observation.zip');
     const message =
       '观察快照已下载：' + view.clip + ' · ' + view.time.toFixed(3) + ' s。未保存或修改草稿。';
     set('status', message);
@@ -4453,6 +5496,10 @@ const agentFields = {
 };
 function agentDescription(change) {
   const { op, part, before, after } = change;
+  if (op==='action.chain') return change.clip+' · '+change.root+' · F'+change.frames.join('–')+' · '+change.source+' '+change.referenceSHA256.slice(0,12)+' · '+change.channels.join('，');
+  if (op==='repair.apply') return '回填 '+part+' · '+change.name+' · '+change.pixels+' 个贴图像素 · '+change.sha256.slice(0,12);
+  if (op==='action.key') return change.clip+' · '+change.channel+' · 键 '+change.index+'：'+before+' → '+after+(change.whole?'（整通道平移）':'');
+  if (op==='mark.edit') return '印记 '+before.label+' · '+Object.keys(after).filter(k=>before[k]!==after[k]).map(k=>k+' '+before[k]+' → '+after[k]).join('，');
   if (op === 'part.visibility')
     return (after ? '隐藏：' : '恢复：') + part + (change.masked ? '（贴图仍被遮罩）' : '');
   if (op === 'attachment.add')
@@ -4477,20 +5524,9 @@ function agentDescription(change) {
       .join('；')
   );
 }
-function proposalRows(allRows, next, matrices) {
-  const keep = allRows.filter(
-    row =>
-      !Object.hasOwn(next.props, row.name) &&
-      !Object.hasOwn(next.hidden, row.name) &&
-      !next.masked?.[pose._maskByName[row.name]],
-  );
-  for (const [k, p] of Object.entries(next.props))
-    keep.push({ ...rigidFrame(p, matrices[pose._idx[p.bone]]), tex: k, name: k });
-  return keep;
-}
 async function stageAgentProposal(file) {
-  const basis = agentBasis;
-  if (opBusy || !agentOpen() || !agentCurrent(basis)) return;
+  const basis = {draft:D,version:draftRevision,view:{clip:clipName,time:t}};
+  if (opBusy || !agentOpen()) return;
   clearAgentPreview();
   const run = ++agentRun,
     current = () => agentGuard(basis, run);
@@ -4500,36 +5536,63 @@ async function stageAgentProposal(file) {
     const { decodeProposal, materializeProposal } = await import('./model_agent.js');
     const { proposal, art } = await decodeProposal(file, basis, current);
     current();
-    const result = await api('proposal-preview', { draft: basis.draft, proposal });
+    const [result, reviewBookmarks] = await Promise.all([
+      api('proposal-preview', {draft:basis.draft, proposal}),
+      api('pose-bookmarks'),
+    ]);
+    basis.view = result.view || basis.view;
     current();
     const { next, fresh } = materializeProposal(basis.draft, proposal, art, result);
-    const { rows, allRows, matrices } = await observationLayers(
-      { ...basis.view },
-      basis.draft,
-      current,
-    );
-    const after = proposalRows(allRows, next, matrices);
-    const left = $('agentBefore'),
-      right = $('agentAfter');
-    const view = observationCamera([...rows, ...after], left.width, left.height);
-    fittingLayer(left, rows, view);
-    fittingLayer(right, after, view, { ...img, ...fresh });
+    for (const patch of result.patches || []) {
+      const image=new Image(); image.src='data:image/png;base64,'+patch.value.png; await image.decode();
+      fresh[(patch.section==='skins'?'skin:':'')+patch.part]=image;
+    }
+    current();
+    const poses = [...result.changes.flatMap(c=>c.poses || []),basis.view,...reviewBookmarks].filter((v,i,all)=>all.findIndex(p=>p.clip===v.clip && p.time===v.time)===i);
+    $('agentPose').replaceChildren(...poses.map((f,i)=>new Option(f.clip+' · '+f.time.toFixed(3)+' s'+(f.frame==null?'':' · F'+f.frame+' · Δ '+f.distance.toFixed(2)),i)));
+    const focusPart = basis.view.part;
+    $('agentReviewFocusBox').hidden = !focusPart;
+    $('agentReviewFocus').checked = !!focusPart && basis.view.scope === 'selection';
+    let renderVersion = 0;
+    const drawPose = async () => {
+      const version = ++renderVersion;
+      const f = poses[+$('agentPose').value];
+      const {rows,matrices} = await observationLayers({...f},basis.draft,current);
+      if (version !== renderVersion) return;
+      current();
+      const before = copyFrameRows(rows);
+      let after, afterMatrices;
+      try {
+        D=next; lastTracks=null;
+        afterMatrices = bonesAt(pose,patchedTracks(f.clip),f.time);
+        after = copyFrameRows(costume(afterMatrices,f.clip,f.time));
+      } finally {
+        D=basis.draft; lastTracks=null; costume(matrices,f.clip,f.time);
+      }
+      const visible = (layers, draft, bones) => layers.filter(row => {
+        const prop = draft.props[row.name];
+        return frameGeometry(row, prop && bones[pose._idx[prop.bone]]).state === 'expanded';
+      });
+      const expanded = [...visible(before,basis.draft,matrices), ...visible(after,next,afterMatrices)];
+      const focused = $('agentReviewFocus').checked ? expanded.filter(row => row.name === focusPart) : [];
+      const left=$('agentBefore'), right=$('agentAfter');
+      const camera = observationCamera(focused.length ? focused : expanded,left.width,left.height);
+      fittingLayer(left,before,camera); fittingLayer(right,after,camera,{...img,...fresh});
+      const framing = focused.length ? '局部 · ' + focusPart.split('_').at(-1)
+        : $('agentReviewFocus').checked ? '观察部件在本帧收起 · 全身' : '全身';
+      set('agentView', f.clip + ' · ' + f.time.toFixed(3) + ' s · ' + framing + '（两侧共用取景）');
+      return matrices;
+    };
+    const matrices = await drawPose();
+    $('agentPose').onchange = $('agentReviewFocus').onchange = () => drawPose().catch(e=>agentMessage(e.message));
     set('agentSummary', proposal.summary || '（没有提案说明）');
-    set(
-      'agentView',
-      '同一取景对照：' +
-        basis.view.clip +
-        ' · ' +
-        basis.view.time.toFixed(3) +
-        ' s（正交投影，不显示 Unity 深度）',
-    );
     $('agentChanges').replaceChildren(
       ...result.changes.map(change => el('li', agentDescription(change))),
     );
-    agentDraft = { basis, next };
-    $('agentReview').hidden = false;
+    agentDraft = { basis, next, chainProposal:proposal.operations.some(op=>op.op==='action.chain')?proposal:null };
+    $('agentReview').hidden=false;$('agentObservation').hidden=true;
     const collapsed = result.changes.some(change => {
-      if (change.op === 'part.visibility') return false;
+      if (!change.op.startsWith('attachment.')) return false;
       const [a, b, c, d] = matrices[pose._idx[change.after.bone]];
       return Math.abs(a * d - b * c) < 1e-7;
     });
@@ -4546,11 +5609,12 @@ async function stageAgentProposal(file) {
 }
 async function applyAgentProposal() {
   if (opBusy || !agentOpen() || !agentDraft) return;
-  const { basis, next } = agentDraft,
+  const { basis, next, chainProposal } = agentDraft,
     run = ++agentRun;
   agentBusy(true);
   try {
     agentGuard(basis, run);
+    if (chainProposal) await api('proposal-preview',{draft:basis.draft,proposal:chainProposal});
     await api('validate', next);
     agentGuard(basis, run);
     commitDraft(next);
@@ -4559,8 +5623,9 @@ async function applyAgentProposal() {
       inspect();
     }
     agentBasis = null;
-    $('agentDialog').close();
-    set('status', '已应用 Agent 提案，可一步撤销；未保存、未导出。');
+    clearAgentPreview();await desk.sync();
+    const applied='已应用 Agent 提案，可在模型编辑中保存或整次撤销。';
+    agentMessage(applied);set('status',applied);
   } catch (e) {
     if (agentOpen() && run === agentRun) {
       clearAgentPreview();
@@ -5209,6 +6274,8 @@ let autoFrame = true,
   skinDelta = null;
 function vertexReason(mesh, v) {
   if (mesh.locked?.includes(v)) return '只读：此顶点属于原始非平面或投影不保真的部件。';
+  if (Object.values(D.marks || {}).some(m=>pose?.parts.find(p=>p.name===m.source && p.mesh===id)?.ids.includes(v)))
+    return '此顶点承载已定位的表面印记。';
   if (
     Object.keys(D.skins).some(k =>
       pose?.parts.find(p => p.name === k && p.mesh === id)?.ids.includes(v),
@@ -5250,9 +6317,9 @@ function frameModel(parts) {
       u = Math.max(u, y);
     }
   }
-  if (l === Infinity) {
+  if (l === Infinity || r-l < 1e-5 || u-b < 1e-5) {
     cam ??= { s: 1, x: W / 2, y: H / 2 };
-    return;
+    return true;
   }
   if (
     !cam ||
@@ -5338,32 +6405,16 @@ function template(p) {
 }
 let chosenSkin = '';
 function skinTools(p) {
-  let bone = p.influences[0];
-  field('控制此片的骨骼', bone, v => (bone = v), {
+  if (!p.influences.includes(partInfluence)) partInfluence = p.influences[0];
+  field('控制此片的骨骼', partInfluence, v => (partInfluence = v), {
     choices: p.influences.map(n => [n, boneLabel(n)]),
   });
-  btn('编辑此骨的动作', async () => {
-    let clip = clipName,
-      at = t;
-    await changeMode('bone');
-    areaReset();
-    let opts = Object.keys(C().channels).filter(n => n.startsWith(bone + '/')),
-      tok = opts.find(n => n.endsWith('/rotate/value')) || opts[0];
-    if (!tok) {
-      set('status', `动作 ${clip} 没有这根骨的可写通道，请选择另一骨或动作。`);
-      return;
-    }
-    list(tok);
-    await select(tok, false);
-    setClock(at);
-    keyNo = nearestKey();
-    inspect();
-    drawSoon();
-  });
+  btn('编辑此骨的动作', () => openTab('bone').catch(error));
   if (!p.inherit) {
     memo('该片无法可靠分离原 UV 或顶点，不提供继承蒙皮换图。');
     return;
   }
+  const artStart = $('tools').children.length;
   let e = D.skins[p.name];
   btn('导出此片 PNG 模板', () =>
     downloadPNG(template(p), p.name.split('_').pop() + '-' + short(p.anchor) + '.png'),
@@ -5390,6 +6441,7 @@ function skinTools(p) {
   memo(
     `原片 ${p.ids.length} 顶点、${p.influences.length} 根有效影响骨。照模板方向绘制透明 PNG，留原接缝；宽高倍率改实际网格，不是只拉贴图。`,
   );
+  partSection(artStart, '蒙皮与 PNG');
 }
 $('skinFile').onchange = async e => {
   let k = chosenSkin,

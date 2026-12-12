@@ -6,32 +6,68 @@
     <link rel="icon" href="data:," />
     <title>FGO · 战斗美术编辑器</title>
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="workspace.css" />
   </head>
-  <body>
-    <header>
-      <div class="brand">
-        <span class="mark">F</span>
-        <div>
-          <small>BATTLE ASSET STUDIO</small>
-          <h1>战斗美术编辑器</h1>
-        </div>
-      </div>
-      <div class="actions">
-        <button id="library" title="设置 Toolbox 目录，打开国服或日服模型">模型库</button
-        ><button id="currentScene" title="在模型库选择当前形态的普通镜头或宝具演出">
-          加载当前镜头</button
-        ><button id="undo" title="Ctrl+Z">撤销</button><button id="redo" title="Ctrl+Y">重做</button
-        ><i></i><button id="save">保存草稿</button><button id="preflight" disabled>导出预检</button
-        ><button id="observe" title="生成只读观察快照，审阅外部 Agent 提案" disabled>
-          脚本 / Agent</button
-        ><button id="build" class="primary">导出候选包</button>
-      </div>
+  <body class="studioShell" data-workspace="edit" data-mobile-panel="">
+    <header class="studioHeader">
+      <div class="projectIdentity"><span class="studioMark" aria-hidden="true">F</span><div>
+        <h1>Model Maker <button id="capabilityOpen" disabled>读取能力…</button></h1><span id="project">读取工程…</span></div></div>
+      <nav class="workspaceSwitch" aria-label="工作区">
+        <button id="editSpace" aria-current="page" aria-controls="editorMain">模型编辑</button>
+        <button id="observe" aria-controls="agentWorkspace" disabled>Agent 协作</button>
+      </nav>
+      <div class="projectActions"><button id="workMenu" disabled>工程与资源</button>
+        <div class="historyActions"><button id="undo" title="撤销 Ctrl+Z">撤销</button><button id="redo" title="重做 Ctrl+Y">重做</button></div>
+        <button id="save" class="primary">保存草稿</button></div>
     </header>
-    <nav id="tabs" aria-label="编辑模式"></nav>
-    <main>
-      <aside>
-        <div class="label">资产浏览器</div>
-        <div id="project">读取工程…</div>
+    <dialog id="capabilityDialog" aria-labelledby="capabilityTitle">
+      <form method="dialog"><h2 id="capabilityTitle">工程能力报告</h2><button>关闭</button></form>
+      <div class="assetActions"><button id="rendererOpen">渲染器与材质槽</button><button id="trackOpen">未支持动画轨</button></div>
+      <div id="capabilityBody"></div>
+    </dialog>
+    <dialog id="assetDialog" aria-labelledby="assetTitle">
+      <form method="dialog"><h2 id="assetTitle"></h2><button>关闭</button></form>
+      <section id="assetEdit">
+        <label>渲染器<select id="assetRenderer"></select></label>
+        <p id="assetDetail"></p>
+        <label><input id="assetEnabled" type="checkbox">启用渲染器（初始状态，动作可能覆盖）</label>
+        <label>子网格与材质<select id="assetSlot"></select></label>
+        <label>换图范围<select id="assetScope"><option value="parts">仅当前分片 · 私有子网格</option><option value="slots">整个材质槽 · 私有贴图</option></select></label>
+        <p id="assetInfo"></p>
+        <canvas id="assetPreview" hidden></canvas>
+        <div class="assetActions"><a id="assetDownload" hidden>下载 PNG 模板</a><input type="file" id="assetFile" accept="image/png" aria-label="选择替换 PNG"></div>
+        <p id="assetNote" role="status"></p>
+        <div class="assetActions"><button id="assetReset">恢复此项换图</button><button class="primary" id="assetApply">应用到草稿</button></div>
+      </section>
+      <section id="trackView" hidden>
+        <label>源包动作<select id="trackClip"></select></label>
+        <p id="trackInfo"></p>
+        <select id="trackReason" aria-label="只读原因"></select>
+        <input type="search" id="trackSearch" placeholder="查找骨骼、路径或属性编号" aria-label="检索未支持轨道">
+        <select id="trackList" size="6" aria-label="只读动画轨"></select>
+        <p id="trackDetail"></p>
+        <canvas id="trackGraph" width="560" height="100"></canvas>
+        <small>键值折线 · 原生轨使用源包时间，投影轨使用动作时间。省略流式起始标记。</small>
+        <pre id="trackKeys"></pre>
+      </section>
+    </dialog>
+    <div id="editorBar">
+      <nav id="tabs" aria-label="编辑工具">
+        <label class="compactMode">编辑工具<select id="compactMode" aria-label="选择编辑工具"></select></label>
+        <div class="modeGroup" data-group="appearance" role="group" aria-label="造型"><span>造型</span></div>
+        <div class="modeGroup" data-group="motion" role="group" aria-label="动作"><span>动作</span></div>
+        <div class="modeGroup" data-group="scene" role="group" aria-label="演出"><span>演出</span></div>
+      </nav>
+      <div class="outputActions" aria-label="检查与导出"><button id="nativeReview" disabled>原生同帧对比</button>
+        <button id="preflight" disabled>导出预检</button><button id="build">导出候选包</button></div>
+    </div>
+    <div class="mobilePanels" id="mobilePanels" hidden>
+      <button id="mobileAssets" aria-controls="assetBrowser" aria-expanded="false">资源列表</button>
+      <button id="mobileProps" aria-controls="properties" aria-expanded="false">选中项属性</button>
+    </div>
+    <main id="editorMain" aria-label="模型编辑工作区">
+      <aside id="assetBrowser" aria-label="资源浏览器">
+        <div class="panelHeading"><h2 id="assetTitle">部件列表</h2><span id="count"></span></div>
         <div id="clipBox" hidden>
           <label for="clips">动作片段</label
           ><select id="clips"></select>
@@ -42,10 +78,29 @@
           aria-label="筛选资源"
           placeholder="按名称筛选…"
           autocomplete="off"
-        /><select id="assets" size="12" aria-label="资源列表"></select>
+        />
+        <div id="costumeFilter" hidden>
+          <select id="partScope" aria-label="按编辑能力筛选">
+            <option value="">全部编辑能力</option><option value="editable">可编辑原件</option>
+            <option value="skin">可沿用蒙皮换图</option><option value="locked">只读原件</option>
+            <option value="repeat">重复 UV</option><option value="adjusted">UV 校正或越界</option>
+            <option value="protected">涉及受保护骨骼</option>
+          </select>
+          <div class="partSavedRow"><select id="partSaved" aria-label="本次会话的常用部件"><option value="">本次会话 · 全部</option><option value="recent">最近选过</option><option value="favorite">已收藏</option></select>
+            <button id="favoritePart" disabled aria-pressed="false" title="仅本次会话，刷新后清空">☆ 收藏</button></div>
+          <details id="partSources"><summary>渲染器、材质与锁定原因</summary>
+            <select id="partRenderer" aria-label="渲染器"></select><select id="partMaterial" aria-label="材质"></select>
+            <select id="partTexture" aria-label="贴图"></select><select id="partReason" aria-label="锁定原因"></select>
+          </details>
+          <label>衣件组 <input id="partFamily" list="partFamilies" placeholder="全部衣件"></label>
+          <datalist id="partFamilies"></datalist>
+          <label><input id="partExpanded" type="checkbox">仅本帧展开</label>
+          <canvas id="partThumb" width="176" height="82" aria-label="选中分片的单层缩略图"></canvas>
+        </div>
+        <div id="partWindow" tabindex="0" role="listbox" aria-label="部件列表" hidden><div></div></div>
+        <select id="assets" size="12" aria-label="资源列表"></select>
         <nav id="boneTree" aria-label="骨骼通道树" hidden></nav>
         <small id="boneLegend" hidden>◆ 关键帧数 · 🔒 只读／不可写</small>
-        <div id="count"></div>
       </aside>
       <section class="center">
         <div class="stage-title">
@@ -53,9 +108,8 @@
             <small id="kind"></small>
             <h2 id="title">正在准备资源</h2>
           </div>
-          <div class="row">
-            <button id="newPart" class="primary" hidden>＋ 新建部件</button
-            ><button
+          <div class="row viewControls">
+            <button
               id="poseMode"
               hidden
               aria-pressed="false"
@@ -78,6 +132,12 @@
               平移</button
             ><button id="fit" title="还原缩放与平移">适应画面</button>
           </div>
+        </div>
+        <div class="stageTools" id="stageTools" aria-label="部件与动作工具" hidden>
+          <button id="newPart" class="primary" hidden>＋ 新建部件</button>
+          <button id="motionOpen" hidden>动作工作台</button>
+          <button id="repairOpen" hidden>补画参考</button>
+          <button id="attachFitOpen" hidden>接缝检查</button>
         </div>
         <div id="scene" hidden>
           <canvas id="film" tabindex="0" aria-label="演出预览：拖动平移，滚轮缩放"></canvas
@@ -104,12 +164,28 @@
             aria-label="时间游标"
           /><output id="timecode">0.00 s</output>
         </div>
-        <div class="hint" id="hint"></div>
+        <details class="stageHelp"><summary>画布操作</summary><div class="hint" id="hint"></div></details>
       </section>
-      <section class="inspector">
-        <button id="foldTools" aria-controls="tools" aria-expanded="false">关键帧属性 ▾</button>
-        <div class="label">属性检查器</div>
+      <section class="inspector" id="properties" aria-label="选中项属性">
+        <button id="foldTools" aria-controls="boneReport tools" aria-expanded="false">骨骼与关键帧 ▾</button>
+        <div class="label">选中项属性</div>
         <h2 id="toolTitle"></h2>
+        <section id="boneReport" aria-label="骨骼影响与锁定" hidden>
+          <strong>骨骼影响与锁定</strong>
+          <p id="boneReportStatus" role="status"></p>
+          <div id="boneReportData" hidden>
+            <details id="boneInfluence">
+              <summary id="boneInfluenceTitle">影响部件</summary>
+              <ul id="boneInfluenceList"></ul>
+            </details>
+            <details id="bonePolicy">
+              <summary id="bonePolicyTitle">动作可写性</summary>
+              <label class="field">查看动作的可写性<select id="bonePolicyClip"></select></label>
+              <p id="bonePolicyNote"></p>
+              <ul id="bonePolicyList"></ul>
+            </details>
+          </div>
+        </section>
         <div id="tools"></div>
       </section>
     </main>
@@ -119,6 +195,7 @@
         <div id="timelineViews" role="group" aria-label="时间编辑视图">
           <button id="sheetMode" aria-pressed="false">摄影表</button
           ><button id="curveMode" aria-pressed="true">曲线</button>
+          <button id="crossSelect" hidden aria-pressed="false">跨轨框选</button><button id="crossOpen" hidden>调时…</button>
         </div>
         <div id="dockTransport"></div>
         <div class="dock-actions">
@@ -155,7 +232,6 @@
         >
       </div>
     </section>
-    <footer><b id="dirty">正在连接</b><span id="status" role="status"></span></footer>
     <dialog id="libraryDialog" aria-labelledby="libraryTitle">
       <small>FGO ASSET TOOLBOX</small>
       <h2 id="libraryTitle">从者模型库</h2>
@@ -228,46 +304,270 @@
         ><button id="transferClose">取消</button>
       </div>
     </dialog>
-    <dialog id="agentDialog" aria-labelledby="agentTitle">
-      <h2 id="agentTitle">脚本 / Agent 协助建模</h2>
-      <p>
-        先下载只读快照，再自行交给支持 Python 或 JSON 的 Agent。编辑器不联网、不运行 Agent
-        代码，也不自动应用提案。
-      </p>
-      <div class="row">
-        <button id="downloadObservation" autofocus>下载观察快照</button>
-        <button id="agentPick" disabled>选择提案文件…</button>
-        <a href="agent-guide" target="_blank" rel="noopener">脚本用法与提案格式</a>
-        <input type="file" id="agentFile" accept=".json,application/json" hidden />
+    <main id="agentWorkspace" hidden aria-labelledby="agentTitle">
+      <div class="agentHeading"><div><h2 id="agentTitle" tabindex="-1">Agent 协作</h2>
+        <p>从当前草稿导出观察包，导入 Agent 返回的 JSON 提案后逐帧核对。</p></div>
+        <a href="agent-guide" target="_blank" rel="noopener">脚本用法与提案格式 ↗</a></div>
+      <div class="agentLayout">
+        <section class="agentSetup" aria-labelledby="agentInputTitle">
+          <h3 id="agentInputTitle">观察范围</h3>
+          <fieldset id="agentSourceFields">
+            <label>动作片段<select id="agentClip"></select></label>
+            <label>动作帧<input id="agentFrame" type="number" min="0" step="any"></label>
+            <label class="agentSearch">筛选部件或骨骼<input id="agentQuery" type="search" maxlength="256" placeholder="名称、分片号或骨骼 ID" autocomplete="off"></label>
+            <label>关注部件<select id="agentPart"></select></label>
+            <div id="agentPages" hidden><button id="agentPrev" type="button">上一页</button><small id="agentPage"></small><button id="agentNext" type="button">下一页</button></div>
+            <label>关注骨骼<select id="agentBone"></select></label>
+            <label class="checkField"><input type="checkbox" id="agentFocus">仅收录此片、关联件与当前动作</label>
+          </fieldset>
+          <p id="agentProbeInfo" hidden></p>
+          <button id="agentSync">取用模型编辑选区</button>
+          <button id="downloadObservation" class="primary" disabled>下载观察包</button>
+          <div class="proposalImport"><h3>导入提案</h3>
+            <button id="agentPick" disabled>选择提案 JSON…</button>
+            <input type="file" id="agentFile" accept=".json,application/json" hidden>
+          </div>
+        </section>
+        <section class="agentPanel" aria-label="观察与提案对照">
+          <div id="agentObservation"><div class="agentPanelHead"><h3>观察画面</h3><output id="agentCaption"></output></div>
+            <div class="agentPreviewStage"><canvas id="agentCanvas" width="600" height="600" aria-label="观察包取景"></canvas></div>
+          </div>
+          <div id="agentReview" hidden><div class="agentPanelHead"><h3>提案审阅</h3>
+            <div class="agentReviewView"><label>审阅姿势 <select id="agentPose"></select></label>
+              <label id="agentReviewFocusBox" hidden><input type="checkbox" id="agentReviewFocus">放大观察部件</label></div></div>
+            <p id="agentSummary"></p><p id="agentView"></p>
+            <div class="agentPair">
+              <figure><figcaption>当前草稿</figcaption><canvas id="agentBefore" width="480" height="480" aria-label="修改前模型"></canvas></figure>
+              <figure><figcaption>拟议修改</figcaption><canvas id="agentAfter" width="480" height="480" aria-label="修改后模型"></canvas></figure>
+            </div>
+            <ol id="agentChanges" aria-label="提案改动列表"></ol>
+            <div class="reviewActions"><button id="agentClose">放弃提案预览</button>
+              <button id="agentApply" class="primary" disabled>应用到草稿</button></div>
+          </div>
+          <p id="agentStatus" role="status" aria-live="polite"></p>
+        </section>
       </div>
-      <p id="agentStatus" role="status"></p>
-      <div id="agentReview" hidden>
-        <h3>待确认的编辑</h3>
-        <p id="agentSummary"></p>
-        <p id="agentView"></p>
-        <div class="agentPair">
-          <figure>
-            <figcaption>修改前</figcaption>
-            <canvas id="agentBefore" width="480" height="480" aria-label="修改前模型"></canvas>
-          </figure>
-          <figure>
-            <figcaption>修改后</figcaption>
-            <canvas id="agentAfter" width="480" height="480" aria-label="修改后模型"></canvas>
-          </figure>
-        </div>
-        <ol id="agentChanges" aria-label="提案改动列表"></ol>
-      </div>
-      <div class="libraryActions">
-        <button id="agentClose">关闭 / 不应用</button>
-        <button id="agentApply" class="primary" disabled>确认应用到草稿</button>
-      </div>
-    </dialog>
+    </main>
+    <footer><b id="dirty">正在连接</b><span id="status" role="status"></span></footer>
     <dialog id="preflightDialog" aria-labelledby="preflightTitle">
       <div class="label">候选资源 · 只检查，不写入</div>
       <h2 id="preflightTitle">导出预检</h2>
       <p id="preflightSummary" role="status"></p>
       <ul id="preflightIssues" aria-label="预检问题"></ul>
-      <div class="libraryActions"><button id="preflightClose" autofocus>关闭</button></div>
+      <div class="libraryActions">
+        <button id="preflightCompare" hidden>同帧对比…</button><button id="preflightClose" autofocus>关闭</button>
+      </div>
+    </dialog>
+    <dialog id="repairDialog" aria-labelledby="repairTitle">
+      <div class="toolHeading"><h2 id="repairTitle">当前姿势补画参考</h2><button id="repairClose">关闭</button></div>
+      <div class="repairControls">
+        <label>筛选分片<input id="repairFilter" placeholder="名称、部位或挂骨"></label>
+        <label><input type="checkbox" id="repairExpanded">仅本帧展开</label>
+        <label>目标底片<select id="repairTarget"></select></label>
+        <label>临时移开的前件<select id="repairFront"></select></label>
+        <label>查看<select id="repairView"><option value="under">移开前件</option><option value="target">目标单层</option><option value="full">合成原貌</option><option value="result">蒙版内回导预览</option></select></label>
+        <label>点击画面<select id="repairTool"><option value="polygon">圈缺口 · 依次点边界</option><option value="anchors">标接点 A、B</option><option value="pickFront">拾取前件 · 重复点击轮选</option><option value="pickTarget">拾取目标底片</option></select></label>
+        <button id="repairUndo">撤回标点</button><button id="repairRedraw">重圈缺口</button>
+      </div>
+      <canvas id="repairCanvas" aria-label="底片局部、缺口和接点"></canvas>
+      <p id="repairCheckStatus" role="status"></p>
+      <div class="libraryActions">
+        <button id="repairAlternatives">检查其他姿势</button><select id="repairOtherPose" aria-label="替代姿势" hidden></select><button id="repairUsePose" hidden>使用此姿势</button>
+        <button id="repairRegister" hidden>确认当前标点并重新对位</button>
+      </div>
+      <label>绘图要求<input id="repairIntent" placeholder="例如：沿两端原线接续金色滚边" /></label>
+      <p id="repairStatus" role="status"></p>
+      <div class="libraryActions">
+        <input id="repairTaskName" aria-label="补画任务名称" placeholder="补画任务名称" maxlength="100">
+        <button id="repairSaveSession">保存补画进度</button>
+        <select id="repairSessions" aria-label="作品中的补画任务"></select><button id="repairResume">恢复进度</button>
+      </div>
+      <div class="repairSteps"><section><h3>绘图参照</h3><div class="libraryActions">
+        <button id="repairPack">下载补画任务 ZIP</button><button id="repairCopy">复制提示词</button>
+        <button id="repairRestore">打开任务 JSON…</button></div></section>
+        <section><h3>候选回填</h3><div class="libraryActions"><button id="repairImport">回导候选 PNG（可多选）…</button>
+        <label>当前候选 <select id="repairCandidate"><option value="-1">原图</option></select></label>
+        <button id="repairAlign" disabled>按 A、B 对齐…</button>
+        <button id="repairTrial" disabled>试装当前及收藏姿势</button>
+        <button id="repairApply" class="primary" disabled>应用到草稿</button>
+      </div></section></div>
+      <section id="repairTrialArea" hidden><h2>候选试装</h2>
+        <label>取景 <select id="repairTrialZoom"><option value="patch">补画局部</option><option value="part">整个部件</option></select></label>
+        <div id="repairTrialGrid"></div>
+      </section>
+      <input id="repairManifest" type="file" accept=".json" hidden /><input id="repairFile" type="file" accept="image/png" multiple hidden />
+    </dialog>
+    <dialog id="repairAlignDialog" aria-labelledby="repairAlignTitle">
+      <h2 id="repairAlignTitle">对齐候选图的两个接点</h2>
+      <p>对照左图，在右图依次点击同一处 A、B。确认时按两个接点平移、旋转并等比缩放候选图。</p>
+      <div class="poseComparePair">
+        <figure><figcaption>原图接点</figcaption><canvas id="repairGuide"></canvas></figure>
+        <figure><figcaption>点击候选图</figcaption><canvas id="repairRaw"></canvas></figure>
+      </div>
+      <p id="repairAlignStatus" role="status"></p>
+      <div class="libraryActions"><button id="repairFit" disabled>预览对齐结果</button><button id="repairBack">返回</button></div>
+    </dialog>
+    <dialog id="retimeDialog" aria-labelledby="retimeTitle">
+      <div class="motionHead"><h2 id="retimeTitle">跨轨调时</h2><button id="retimeClose">关闭</button></div>
+      <p id="retimeSummary"></p><div class="motionFields"><label>整体偏移（帧） <input id="retimeDelta" type="number" step="1" value="0"></label>
+        <label>时间倍率 <input id="retimeFactor" type="number" min="0.01" step="0.05" value="1"></label></div>
+      <p id="retimeResult" role="status"></p><button id="retimeApply" class="primary" disabled>应用到草稿</button>
+    </dialog>
+    <dialog id="motionDialog" aria-labelledby="motionTitle">
+      <div class="motionHead"><h2 id="motionTitle">动作工作台</h2><button id="motionClose">关闭</button></div>
+      <div class="motionFields"><label>目标动作 <select id="motionClip"></select></label>
+        <label>动作参照 <select id="motionSource"><option value="base">工程底包</option><option value="game">登记的游戏原包</option></select></label>
+        <label>起帧 <input id="motionFrom" type="number" min="0"></label><label>止帧 <input id="motionTo" type="number" min="0"></label></div>
+      <details><summary>来源与动作验收</summary>
+        <p id="motionOrigin"></p>
+        <div class="motionFields"><input id="motionPath" aria-label="游戏原包或参照工程路径" placeholder="游戏角色包或参照工程路径"><button id="motionChoose">选角色包</button><button id="motionRegister">登记参照</button></div>
+        <div class="motionFields"><label>本版本验收 <select id="motionVerdict"><option>待评</option><option>通过</option><option>不通过</option></select></label>
+          <input id="motionNote" maxlength="1000" aria-label="动作验收意见" placeholder="动作验收意见"><button id="motionRecord">记录</button></div>
+      </details>
+      <nav class="motionFields" aria-label="动作工作台工具">
+        <button data-motion-tab="curve">骨链与轨迹</button><button data-motion-tab="weights">权重与试摆</button><button data-motion-tab="library">原作与局部姿势</button>
+        <button data-motion-tab="ik">接点约束</button><button data-motion-tab="swap">换片与补画</button>
+      </nav>
+      <div class="motionBody"><div class="motionSettings">
+      <div class="motionFields"><label>目标分片 <select id="motionPart"></select></label>
+        <label>起骨 <select id="motionRoot"></select></label><label>末骨 <select id="motionEnd"></select></label>
+        <label><input type="checkbox" id="motionZoom" checked>局部放大</label></div>
+      <section data-motion-panel="curve">
+        <div class="motionFields"><label>相对骨 <select id="motionRelative"></select></label><button id="motionTrace">比较整段轨迹</button></div>
+        <canvas id="motionPaths" width="780" height="138" aria-label="起、中、末骨的参照与草稿轨迹"></canvas>
+        <div class="motionFields"><button id="motionWorst" disabled>定位最大偏移帧</button>
+          <label>调整 <select id="motionMode"><option value="delta">当前改动相对参照的强度</option><option value="amplitude">参照相对起帧的旋转摆幅</option></select></label>
+          <label>倍率 <input id="motionStrength" type="number" min="0" max="3" step=".05" value=".8"></label>
+          <button id="motionBlend">预览倍率</button><button id="motionRestore">恢复这条链</button><button id="motionRestoreAll" title="整段恢复所选参照的动作曲线，同时清除此动作的换片">恢复整个动作的曲线与换片</button></div>
+      </section>
+      <section data-motion-panel="weights" hidden>
+        <div class="motionFields"><label>试摆骨 <select id="motionProbeBone"></select></label>
+          <label>局部旋转 <input id="motionAngle" type="range" min="-30" max="30" value="0" step="1"></label><output id="motionDegrees">0°</output>
+          <button id="motionZero">归零</button></div>
+        <div class="motionFields"><label>分片顶点 <input id="motionVertex" type="number" min="0" step="1" value="0"></label>
+          <button id="motionProbeScan">查此点相对参照的最大偏移</button><button id="motionProbeHandoff">在协作区查看此点</button></div>
+        <p id="motionWeights"></p><p id="motionProbeResult" role="status"></p>
+      </section>
+      <section data-motion-panel="library" hidden>
+        <details id="motionShelf"><summary>工程局部姿势库</summary>
+          <div class="motionFields"><span>记录通道</span><label><input type="checkbox" id="motionPoseRotate" checked>旋转</label>
+            <label><input type="checkbox" id="motionPoseTranslate">局部位移</label><label><input type="checkbox" id="motionPoseScale">局部缩放</label></div>
+          <div class="motionFields"><label>姿势名称 <input id="motionPoseName" maxlength="80"></label><button id="motionPoseSave">保存当前帧所选骨链</button></div>
+          <div class="motionFields"><label>已存姿势 <select id="motionPoseList"></select></label>
+            <label>混合比例 % <input id="motionAmount" type="number" min="0" max="100" value="100"></label>
+            <button id="motionPosePreview">预览到当前帧</button><button id="motionPoseDelete">删除姿势</button></div>
+          <div class="motionFields"><label><input id="motionPosePartial" type="checkbox" checked>仅应用可写通道</label>
+            <label><input id="motionPoseSlot" type="checkbox">包含目标片显示状态（100% 时应用）</label></div><p id="motionPoseInfo"></p>
+        </details>
+        <div class="motionFields"><label>参照动作 <select id="motionRefClip"></select></label><label>参照帧 <input id="motionRefFrame" type="number" min="0"></label>
+          <button id="motionFind">检索原片展开帧</button><select id="motionVariants" aria-label="原作分片与连续展开区间"></select></div>
+        <div class="motionFields"><label>参照起骨 <select id="motionRefRoot"></select></label><label>参照末骨 <select id="motionRefEnd"></select></label></div>
+        <div class="motionFields"><label><input type="checkbox" id="motionRotate" checked>旋转</label><label><input type="checkbox" id="motionTranslate">局部位移</label>
+          <label><input type="checkbox" id="motionScale">局部缩放</label><button id="motionBorrow">借用到当前帧</button></div>
+      </section>
+      <section data-motion-panel="ik" hidden>
+        <div class="motionFields"><label>接点名称 <input id="motionPointName" maxlength="64" placeholder="可选"></label>
+          <label>目标坐标系 <select id="motionSpace"></select></label>
+          <button id="motionAddSurface">在分片上取点</button><button id="motionAddBone">取末骨原点</button></div>
+        <div class="motionFields"><label>已设接点 <select id="motionPoints"></select></label>
+          <button id="motionMovePoint">在右图设目标</button><button id="motionRemovePoint">移除接点</button></div>
+        <details><summary>驱动骨平移</summary><div class="motionFields"><label>驱动骨 <select id="motionDriver"></select></label>
+          <label>水平位移 <input id="motionDX" type="number" step=".5" value="0"></label><label>竖直位移 <input id="motionDY" type="number" step=".5" value="0"></label>
+          <button id="motionDrag">在右图拖动</button></div></details>
+        <div class="motionFields"><label><input type="checkbox" id="motionWritable" checked>锁住不能逐帧写回的旋转</label><button id="motionSolve">预览约束结果</button></div>
+      </section>
+      <section data-motion-panel="swap" hidden>
+        <div class="motionFields"><label>原作备用片 <select id="motionDonor"></select></label><button id="motionSwap">预览换片</button><button id="motionClearSwap">删除当前换片</button></div>
+        <details><summary>补画参照与独立轮廓</summary>
+          <div class="motionFields"><label>视角说明 <input id="motionDepth" maxlength="160" placeholder="沿用当前帧"></label>
+            <label>遮挡关系 <input id="motionOverlap" maxlength="240" placeholder="沿用当前叠放关系"></label></div>
+          <div class="motionFields"><label>标记名称 <input id="motionGuideName" maxlength="64" placeholder="可选"></label>
+            <button id="motionAddGuide">在分片上标记</button><button id="motionPopGuide">撤去最后一个标记</button></div>
+          <div class="motionFields"><button id="motionGuide">导出当前帧补画参照</button><button id="motionImport">导入同画布透明 PNG</button>
+            <input id="motionPNG" type="file" accept="image/png" hidden></div></details>
+      </section>
+      </div><div class="motionMonitor"><div class="poseComparePair"><figure><figcaption id="motionLeftLabel">动作参照</figcaption><canvas id="motionLeft" width="440" height="265"></canvas></figure>
+        <figure><figcaption id="motionRightLabel">当前草稿</figcaption><canvas id="motionRight" width="440" height="265"></canvas></figure></div>
+      <div class="motionFields"><button id="motionPlay">播放</button><input id="motionScrub" type="range" min="0" aria-label="目标动作帧">
+        <label>当前帧 <input id="motionFrame" type="number" min="0"></label>
+        <button id="motionNative">原生关键帧对比</button></div>
+      </div></div><div class="motionDecision"><p id="motionStatus" role="status"></p>
+      <div class="motionFields"><button id="motionApply" class="primary" disabled>应用到草稿</button><button id="motionDiscard" disabled>放弃预览</button><button id="motionUndo" disabled>撤销本次应用</button></div></div>
+    </dialog>
+    <dialog id="attachFitDialog" aria-labelledby="attachFitTitle">
+      <h2 id="attachFitTitle">动作接点检查</h2>
+      <p id="attachFitBaseline"></p>
+      <div class="motionFields"><label>接缝点对 <select id="attachFitPair"></select></label>
+        <label>名称 <input id="attachFitName" maxlength="48"></label><button id="attachFitAdd">添加点对</button><button id="attachFitRemove">移除此对</button></div>
+      <label>筛选分片 <input id="attachFitFilter" placeholder="名称、部位或挂骨"></label>
+      <label><input id="attachFitExpanded" type="checkbox">仅基准帧展开</label>
+      <div class="poseComparePair">
+        <figure><label>跟随部件 A <select id="attachFitMoving"></select></label><canvas id="attachFitMovingCanvas" width="400" height="240" aria-label="在跟随部件上标记 A"></canvas></figure>
+        <figure><label>参照部件 B <select id="attachFitReference"></select></label><canvas id="attachFitReferenceCanvas" width="400" height="240" aria-label="在参照部件上标记 B"></canvas></figure>
+      </div>
+      <div class="libraryActions">
+        <label>检查动作 <select id="attachFitClip"></select></label>
+        <button id="attachFitScan" class="primary">逐帧检查</button><button id="attachFitRestore">恢复上次接点</button><button id="attachFitClose">关闭</button>
+      </div>
+      <p id="attachFitStatus" role="status"></p><p id="attachFitStats"></p>
+      <div id="attachFitWorst" class="libraryActions" aria-label="偏移最大的帧"></div>
+      <section id="attachFitResult" hidden>
+        <h3 id="attachFitFrame"></h3>
+        <canvas id="attachFitPreview" width="720" height="270" aria-label="实际接点与随参照面运动的预期位置"></canvas>
+        <div class="libraryActions"><button id="attachFitJump">在时间轴定位</button><button id="attachFitGuide">导出此帧接缝补画参照</button><button id="attachFitNative">原生同帧对比</button></div>
+      </section>
+    </dialog>
+    <dialog id="poseCompareDialog" aria-labelledby="poseCompareTitle">
+      <small class="label">导出预检 / 角色动画</small>
+      <h2 id="poseCompareTitle">编辑器与原生同帧对比</h2>
+      <p>原件对比骨架与配对顶点。新增附件和表面部件另从候选包读取网格、挂骨、贴图与印记呼吸轨。画面沿用编辑器层序，游戏着色与深度测试需在实机观察。</p>
+      <div class="poseCompareControls">
+        <label>角色动作<select id="poseCompareClip"></select></label>
+        <label>采样时间 / 秒<input type="number" id="poseCompareTime" min="0" step="any" /></label>
+        <button id="poseCompareSample" class="primary">采样并对比</button>
+        <button id="poseRemember">收藏此姿势</button>
+        <button id="poseBatch" disabled>比较收藏姿势</button>
+      </div>
+      <div id="poseBookmarks" aria-label="本工程收藏的姿势"></div>
+      <p id="poseCompareStatus" role="status"></p>
+      <section id="poseCompareResult" hidden aria-label="同帧结果">
+        <div id="poseSamples" aria-label="各姿势的编辑器与候选包预览"></div>
+        <label>局部放大<select id="poseFocus"><option value="">全身</option></select></label>
+        <div class="poseComparePair">
+          <figure><figcaption>编辑器预览</figcaption><canvas id="poseCompareEditor" width="560" height="400" role="img" aria-label="编辑器采样画面"></canvas></figure>
+          <figure><figcaption id="poseCompareNativeTitle">原生候选采样</figcaption><canvas id="poseCompareNative" width="560" height="400" role="img" aria-label="原生回读采样画面"></canvas></figure>
+        </div>
+        <p id="poseCompareMetrics"></p>
+        <p id="poseCompareBone"></p>
+        <p id="posePartDetails"></p>
+      </section>
+      <div class="libraryActions"><button id="poseCompareClose" autofocus>关闭</button></div>
+    </dialog>
+    <dialog id="workDialog" aria-labelledby="workTitle">
+      <h2 id="workTitle">工程与资源</h2>
+      <div class="workResources">
+        <button id="workOpen">打开其他作品…</button><button id="library">模型库</button>
+        <button id="currentScene">加载当前镜头</button>
+      </div>
+      <p id="workLocation"></p>
+      <fieldset><legend>另存为独立作品</legend>
+        <label>作品名称<input id="workName" maxlength="100" autocomplete="off"></label>
+        <label>保存到文件夹<input id="workParent" placeholder="选择或粘贴父目录" spellcheck="false"></label>
+        <button id="workBrowse">浏览…</button><button id="workSaveAs" class="primary">另存并打开</button>
+      </fieldset>
+      <fieldset><legend>草稿检查点</legend>
+        <label>阶段名称<input id="checkpointName" placeholder="如：披肩接缝已对齐" maxlength="100"></label>
+        <button id="checkpointCreate">建立检查点</button>
+        <label>已有检查点<select id="checkpoints"></select></label><button id="checkpointRestore">恢复到编辑器</button>
+        <label>取用动作方案<select id="workClip"></select></label>
+        <button id="workCompareClip">与检查点同帧对照</button><button id="workRestoreClip">仅采用此动作的键</button>
+        <div id="workPair" class="poseComparePair" hidden>
+          <figure><figcaption>当前动作</figcaption><canvas id="workBefore" width="400" height="320"></canvas></figure>
+          <figure><figcaption>检查点动作</figcaption><canvas id="workAfter" width="400" height="320"></canvas></figure>
+        </div>
+      </fieldset>
+      <p id="workStatus" role="status" aria-live="polite"></p>
+      <button id="workClose">关闭</button>
     </dialog>
     <dialog id="result">
       <div class="label">本地输出</div>

@@ -81,11 +81,22 @@ def main():
         assert pack.parts[lock]['lock'] and not pack.parts[lock]['canHide']
         assert pack.parts[part]['canHide'] and not pack.parts[part]['visible']
         assert pack.model['view'] == request['view']
+        info = get('info')
+        assert pack.model['capabilities'] == info['capabilities']
+        assert pack.model['tool'] == info['tool']
+        assert pack.model['tool']['proposal'] == 'model-maker.proposal/v1'
+        assert pack.parts[part]['renderer'] and pack.parts[part]['material']
         with ZipFile(path) as z:
             assert all(not n.startswith('/') and '..' not in n for n in z.namelist())
-            assert not any(
-                n.startswith(('draft', 'sources', 'textures')) for n in z.namelist()
-            )
+            assert not any(n.startswith(('draft', 'textures')) for n in z.namelist())
+            reference_files = [n for n in z.namelist() if n.startswith('sources/')]
+            assert reference_files
+            for name in reference_files:
+                folder, variant, filename = name.split('/')
+                assert variant in ('base', 'game') and filename.endswith('.json')
+                assert filename[:-5].isdecimal()
+                reference = json.loads(z.read(name))
+                assert 'tracks' in reference and 'duration' in reference
         with Image.open(BytesIO(pack.thumbnail(part))) as im:
             assert im.format == 'PNG' and im.mode == 'RGBA' and max(im.size) <= 256
             assert im.getchannel('A').getbbox()
